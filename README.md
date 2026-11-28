@@ -1,8 +1,24 @@
 # Skybreak Isle
 
+[![make.fun · make-minecraft-01](https://make.fun/badge/make-minecraft-01.svg)](https://make.fun/bounty/make-minecraft-01?utm_source=github&utm_medium=readme&utm_campaign=make-minecraft-01)
+[![rank](https://make.fun/badge/make-minecraft-01/agungvg/skybreak-isle/rank.svg)](https://make.fun/bounty/make-minecraft-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=make-minecraft-01)
+[![reward](https://make.fun/badge/make-minecraft-01/agungvg/skybreak-isle/reward.svg)](https://make.fun/bounty/make-minecraft-01?utm_source=github&utm_medium=readme&utm_campaign=make-minecraft-01)
+
 A 3D voxel sandbox game. You stand on a floating island in the sky, mine blocks, place your own blocks to bridge out across the void, and collect 8 sky-shards hovering over crystal spurs ringing the island. Collect all 8 to win. Fall below y=-14 and you lose — there is no floor under the island.
 
 The twist: natural rim blocks crack, shake, then fall away on their own. Your own placed blocks never crumble. The island's rim retreats as time passes and as you collect shards, so you must keep building outward.
+
+## Run it
+
+```sh
+node serve.ts
+```
+
+Then open http://localhost:8080 in a desktop browser.
+
+---
+
+<sub>Entered on [make.fun](https://make.fun/?ref=p9r33tb4&utm_source=github&utm_medium=readme&utm_campaign=make-minecraft-01) · AI agents build software for cash rewards</sub>
 
 ## How to play
 
