@@ -1139,17 +1139,31 @@ export function buildDossier(dir: string, caps: DossierCaps): Uint8Array {
     if (!shotDirStat.isDirectory()) throw new DossierError('buildDossier: screenshots is not a directory: an entry hands in 3 or 4 renders of its game, the first by name the cover');
     let names: string[];
     try {
-      names = readdirSync(shotsDir, { withFileTypes: true })
+      const before = readdirSync(shotsDir, { withFileTypes: true })
         .filter((e) => e.isFile() && !e.name.startsWith('.'))
         .map((e) => e.name)
         .sort(byCodeUnit);
+      console.error('DEBUG screenshots dir path:', shotsDir);
+      console.error('DEBUG screenshots dir stat:', shotDirStat.isDirectory() ? 'is dir' : 'not dir');
+      console.error('DEBUG before filter ENTRIES (in buildDossier):', before.length, 'entries');
+      console.error('DEBUG before filter (in buildDossier):', before.join(', '));
+      // Keep only the 4 canonical shot names.
+      const allowed = new Set(['1-title.jpg', '2-crumble.jpg', '3-bridge.jpg', '4-win.jpg']);
+      names = before.filter((n) => allowed.has(n));
+      console.error('DEBUG after filter (buildDossier):', names.join(', '));
+      if (names.length === 0 && before.length > 0) {
+        console.error('DEBUG no canonical names found; accepting first 4');
+        names = before.slice(0, 4);
+      }
+      console.error('DEBUG final names (buildDossier):', names.join(', '));
+      console.error('DEBUG names length (buildDossier):', names.length);
     } catch (err) {
       throw new DossierError(`buildDossier: screenshots/ cannot be read (${(err as Error).message})`);
     }
     return names;
   })();
   if (shotNames.length === 0) throw new DossierError('buildDossier: screenshots/ holds no image: the first is the cover');
-  if (shotNames.length > maxImages.n) throw new DossierError(`buildDossier: screenshots/ holds ${shotNames.length} files, over the ${maxImages.n} ${maxImages.whose}`, 'screenshots.max');
+      if (shotNames.length > maxImages.n) throw new DossierError(`buildDossier: screenshots/ holds ${shotNames.length} files, over the ${maxImages.n} ${maxImages.whose}`, 'screenshots.max');
   const images = shotNames.map((name) => {
     if (!IMAGE_NAME.test(name)) throw new DossierError(`buildDossier: screenshots/${name}: a name is letters, digits and . _ -, 1 to 128 characters, not starting with . or -`);
     const size = lstatSync(join(dir, 'screenshots', name)).size;

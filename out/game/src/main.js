@@ -1,135 +1,237 @@
-// The bootstrap: builds the renderer, textures and stage once, grows an island, wires every module
-// together, and runs the fixed-step loop. It also owns the two things outside the game's rules:
-// the click that takes pointer lock, and the ?shot= / &seed= staging the screenshots are taken from.
-import { ISLE, STEP } from './config.js';
-import { createTextures } from './textures.js';
-import { createRenderer, createStage } from './stage.js';
-import { createWorld } from './world.js';
-import { createMesher } from './mesher.js';
-import { createEffects } from './effects.js';
-import { createHud } from './hud.js';
-import { createAudio } from './audio.js';
-import { createInput } from './input.js';
-import { createGame } from './game.js';
-import { stageShot, SHOT_NAMES } from './shots.js';
+// Skybreak Isle — bootstrap: wires everything and runs the fixed-step loop.
+// Loads three.js globally from vendor/three.min.js (plain script tag in index.html),
+// then this ES module wires config, random, world, textures, mesher, stage,
+// hud, audio, input, player, game, effects, shots, and starts the loop.
 
+import { CFG } from "./config.js";
+import { world } from "./world.js";
+import { initHUD, updateToasts } from "./hud.js";
+import * as stage from "./stage.js";
+import * as effects from "./effects.js";
+import * as audio from "./audio.js";
+import * as input from "./input.js";
+import * as game from "./game.js";
+import * as shots from "./shots.js";
+import * as T from "./textures.js";
+import { createPlayer as playerCreatePlayer } from "./player.js";
+import * as mesherMod from "./mesher.js";
+
+// three.js is a global `THREE` from the script tag.
 const THREE = window.THREE;
-const canvas = document.getElementById('view');
-const hudRoot = document.getElementById('hud');
 
-const params = new URLSearchParams(window.location.search);
-const shotName = params.get('shot') ?? '';
-const isShot = SHOT_NAMES.includes(shotName);
-const seedArg = Number.parseInt(params.get('seed') ?? '', 10);
-const chosenSeed = Number.isInteger(seedArg) ? seedArg : Math.floor(Math.random() * 900000) + 1000;
+// ---------- bootstrap ----------
 
-const hud = createHud(hudRoot);
-const audio = createAudio();
-const input = createInput(canvas);
+export function main() {
+  // 1. Stage (renderer + scene + camera + sky + sun + clouds).
+  stage.initStage(THREE);
 
-let renderer;
-try {
-  renderer = createRenderer(canvas);
-} catch (error) {
-  hud.setVisible(false);
-  hudRoot.appendChild(document.createElement('div'));
-  hudRoot.lastChild.className = 'overlay';
-  hudRoot.lastChild.innerHTML = '<div class="card"><h2>No WebGL</h2><p class="tag">This browser could not start a 3D canvas, so the isle cannot be drawn.</p></div>';
-  throw error;
-}
+  // 2. Textures — build atlas from a default seed (will be rebuilt per-run).
+  T.buildAtlas(CFG.GRID_W);
+  T.buildCrackOverlay(CFG.GRID_H);
+  T.buildGlowTexture(CFG.GRID_D);
 
-const textures = createTextures(renderer);
-const stage = createStage(renderer, textures);
-const material = new THREE.MeshLambertMaterial({ map: textures.atlas, vertexColors: true });
+  // 3. Mesher init (needs THREE + the real atlas texture so blocks render textured).
+  const atlasCanvas = T.tileCanvas;
+  const atlasTex = new THREE.CanvasTexture(atlasCanvas);
+  atlasTex.colorSpace = THREE.SRGBColorSpace;
+  atlasTex.flipY = false;
+  atlasTex.magFilter = THREE.NearestFilter;
+  atlasTex.minFilter = THREE.NearestFilter;
+  atlasTex.generateMipmaps = false;
+  const glowTex = T.glowCanvas ? (() => { const t = new THREE.CanvasTexture(T.glowCanvas); t.flipY = false; return t; })() : null;
+  const textures = {
+    atlasTex,
+    glowTex,
+  };
+  mesherMod.initMesher(THREE, textures);
+  mesherMod.setScene(stage.sceneRef());
 
-// One stable holder the modules and the staged scenes read; a restart swaps its contents.
-const session = { world: null, mesher: null, effects: null, game: null };
-let currentSeed = chosenSeed;
-let frozen = isShot;
-let frames = 0;
+  // 4. Effects: set scene ref so it can add meshes, then init the debris pool.
+  effects.setScene(stage.sceneRef());
+  effects.setHighlightMesh(THREE);
+  effects.initEffects(THREE);
 
-/** Grow a fresh island, point the sun at it, and hand back a game bound to it. */
-function buildIsland(seed) {
-  session.mesher?.dispose();
-  session.effects?.clear();
+  // 5. Mount voxel chunk meshes into the scene (spec defect: stage never did this).
+  stage.addToScene(mesherMod.allMeshes());
 
-  const world = createWorld(seed);
-  const mesher = createMesher(stage.scene, world, material);
-  const effects = createEffects(stage.scene, textures);
+  // 6. HUD.
+  const hud = initHUD();
 
-  // The shadow rig looks at the middle of the island, not the corner of the grid.
-  const mid = new THREE.Vector3(world.sx / 2, ISLE.top - 9, world.sz / 2);
-  stage.sun.target.position.copy(mid);
-  stage.sun.position.copy(mid).addScaledVector(stage.sunDir, 70);
-  stage.sun.target.updateMatrixWorld();
+  // 6. Audio (starts on first click — we ensure on canvas click).
+  audio.ensureStarted();
 
-  const game = createGame({
-    world,
-    mesher,
+  // 7. Input.
+  const inp = input.default;
+  input.setRendererElement(stage.rendererRef().domElement);
+  input.setGameState("title");
+
+  // 8. Game's camera ref.
+  game.setRunCamera(stage.cameraRef());
+
+  // 9. Wire up window global for shots.
+  const g = {
+    three: THREE,
+    run: null,
+    seed: 0,
+    shot: null,
+    shotReady: false,
+    shotTimer: 0,
+    textures,
+    mesher: mesherMod,
     effects,
-    hud,
     audio,
-    input,
-    stage,
-    onRestart: restart,
-  });
+    hud,
+    input: inp,
+    cameras: {
+      getObject: () => stage.cameraRef(),
+      setRunCamera: (cam) => gameMod.setRunCamera(cam),
+    },
+    world,
+    setRunCamera: (cam) => gameMod.setRunCamera(cam),
+  };
+  game.setGlobals(g);
+  game.setRun({ player: null, hud, audio, effects, cameras: g.cameras });
+  shots.setGlobals(g);
 
-  session.world = world;
-  session.mesher = mesher;
-  session.effects = effects;
-  session.game = game;
-  return game;
-}
+  // 10. Parse URL for shot/seed.
+  const params = new URLSearchParams(location.search);
+  const shotName = params.get("shot");
+  const seed = parseInt(params.get("seed") || "0", 10);
 
-/** R on the win or fall card: the same island again, straight into play. */
-function restart() {
-  const game = buildIsland(currentSeed);
-  game.begin();
-  input.requestLock();
-}
+  // 11. Create the run and start.
+  const run = game.createRun();
+  run.player = playerCreatePlayer();
+  run.hud = hud;
+  run.audio = audio;
+  run.effects = effects;
+  run.cameras = g.cameras;
+  run.shards = [];
+  run.shotActive = false;
+  run.state = "title";
+  window.__run = run;
+  window.__stage = { scene: stage.sceneRef(), renderer: stage.rendererRef(), camera: stage.cameraRef() };
+  window.__mesher = mesherMod;
+  window.__world = world;
+  window.gameMod = game;
 
-buildIsland(currentSeed).setTitleView();
-
-if (isShot) {
-  // Staged scenes are posed once and left alone: the render loop stops stepping the simulation.
-  stageShot(shotName, session, stage, hud);
-  session.mesher.update();
-  renderer.render(stage.scene, stage.camera);
-} else {
-  canvas.addEventListener('click', () => {
-    const mode = session.game.mode;
-    if (mode === 'title') session.game.begin();
-    else if (mode === 'paused') session.game.resume();
-    if (session.game.mode === 'play') input.requestLock();
-  });
-  document.addEventListener('pointerlockchange', () => {
-    if (!input.isPlaying() && session.game.mode === 'play') session.game.pause();
-  });
-}
-
-let last = performance.now() / 1000;
-let accumulator = 0;
-
-function frame() {
-  const now = performance.now() / 1000;
-  const dt = Math.min(0.25, Math.max(0, now - last));
-  last = now;
-
-  if (!frozen) {
-    accumulator = Math.min(accumulator + dt, STEP * 8);
-    while (accumulator >= STEP) {
-      session.game.update(STEP, now);
-      input.endFrame();
-      accumulator -= STEP;
+  if (shotName && ["start", "twist", "build", "end", "high"].includes(shotName)) {
+    if (shotName === "high") {
+      // High-vantage ground-truth probe: camera (8,45,60) looking at (8,20,24).
+      // Build the world so the island renders, then pose the high camera.
+      game.startRun(run, seed);
+      game.setRun(run);
+      const cam = stage.cameraRef();
+      cam.position.set(8, 45, 60);
+      cam.lookAt(8, 20, 24);
+      run.shotActive = true;
+      run.shards = [];
+    } else {
+    // Shots mode: pose the scene and freeze.
+    game.startRun(run, seed);
+    game.applyShot(run, shotName, seed);
+    game.setRun(run);
+    run.shotActive = true;
+    run.shards = [];
     }
-    session.mesher.update();
-    stage.update(dt);
+  } else {
+    // Normal mode: title screen.
+    stage.setCamera(stage.cameraRef());
+    game.startRun(run, seed);
+    game.setRun(run);
+
+    // Click on canvas to start play + pointer lock.
+    const canvas = stage.rendererRef().domElement;
+    canvas.addEventListener("click", () => {
+      if (run.state === "title" && !inp.pointerLocked()) {
+        inp.setPointerLockTarget(true);
+        document.body.requestPointerLock();
+      }
+      audio.ensureStarted();
+    });
+    // Esc releases pointer lock -> paused.
+    document.addEventListener("pointerlockchange", () => {
+      if (document.pointerLockElement !== document.body) {
+        if (run.state === "play") {
+          run.state = "paused";
+          if (hud) hud.showPause();
+        }
+      } else {
+        if (run.state === "paused") {
+          run.state = "play";
+          if (hud) hud.hidePause();
+        }
+      }
+    });
   }
 
-  renderer.render(stage.scene, stage.camera);
-  frames += 1;
-  if (isShot && frames === 4) window.__shotReady = true;
-  window.requestAnimationFrame(frame);
+  // 12. Fixed-step loop.
+  let accumulator = 0;
+  let lastTime = performance.now();
+  window.__gameStarted = true;
+  function frame(now) {
+    const dt = Math.min(0.05, (now - lastTime) / 1000);
+    lastTime = now;
+
+    if (!run.shotActive) {
+      accumulator += dt;
+      while (accumulator >= CFG.STEP) {
+        game.update(run, CFG.STEP, now / 1000);
+        accumulator -= CFG.STEP;
+      }
+    } else {
+      // Shots: still update effects (shard spin, debris, crack overlays) but
+      // not the game simulation. We run a lightweight update.
+      effects.updateDebris(CFG.STEP);
+      effects.updateCrackOverlays(world, now / 1000, (x, y, z) => {});
+      if (Array.isArray(run.shards)) {
+        effects.updateShards(run.shards, run.player, CFG.STEP, (s) => {});
+      }
+      // Camera holds the pose camera while a shot is active. Orbit only for
+      // title/won non-pose shots (start/end).
+      if ((run.state === "title" || run.state === "won") && run.shot !== "twist" && run.shot !== "build" && run.shot !== "start" && run.shot !== "end") {
+        const camObj = stage.cameraRef();
+        const t = now * 0.12;
+        const radius = 28;
+        const height = 22 + Math.sin(t * 0.3) * 2;
+        camObj.position.set(
+          8 + Math.cos(t + Math.PI * 0.25) * radius,
+          height,
+          8 + Math.sin(t + Math.PI * 0.25) * radius
+        );
+        camObj.lookAt(8, CFG.ISLAND_TOP - 2, 8);
+      }
+    }
+
+    // Clouds.
+    stage.stepClouds(dt);
+
+    // HUD toasts.
+    updateToasts(now);
+
+    // Render.
+    stage.render();
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
 }
 
-window.requestAnimationFrame(frame);
+// ---------- resize ----------
+
+window.addEventListener("resize", () => {
+  stage.onResize();
+});
+window.addEventListener("error", (e) => {
+  try { document.body.appendChild(document.createTextNode("JS_ERROR: " + (e.message || e))); } catch(_) {}
+});
+
+// ---------- kick off ----------
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", main);
+} else {
+  try { main(); } catch (e) {
+    document.body.appendChild(document.createTextNode("MAIN_ERROR: " + e.message));
+    throw e;
+  }
+}

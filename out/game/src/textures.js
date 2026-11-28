@@ -1,326 +1,393 @@
-// All of the game's art, drawn from code: a small pixel-art atlas (one 16 px tile per block face),
-// a transparent crack overlay, a soft glow for the shards, and isometric hotbar icons. Nothing is
-// loaded from a file or the network; the textures are canvases turned into three.js textures.
-import { BLOCKS, B } from './config.js';
-import { createRandom } from './random.js';
+// Skybreak Isle — all art drawn from code on canvases.
+// One 16px tile per block face, plus a crack overlay and a soft radial glow.
+// Also paints small isometric hotbar icons from a block's own colour.
 
-const THREE = window.THREE;
+import { CFG } from "./config.js";
 
 const TILE = 16;
-const PAD = 1;
-const CELL = TILE + PAD * 2;
-const GRID = 4;
-const ATLAS = CELL * GRID;
+const ATLAS_SIZE = 128; // 8 tiles across: grass-top, grass-side, dirt, stone, moss, wood-side, wood-top, leaf, crystal
 
-/** Write one pixel of the current tile. */
-function px(ctx, x, y, color) {
-  ctx.fillStyle = color;
-  ctx.fillRect(x, y, 1, 1);
+const atlasCanvas = document.createElement("canvas");
+atlasCanvas.width = ATLAS_SIZE;
+atlasCanvas.height = ATLAS_SIZE;
+const atx = atlasCanvas.getContext("2d");
+
+export const atlas = atx;     // 2D context for the atlas (used by mesher to make textures)
+export const tileCanvas = atlasCanvas; // full atlas canvas
+
+// Colour helpers.
+function rgb(r, g, b) {
+  return `rgb(${r},${g},${b})`;
 }
 
-/** Scatter `count` single pixels from a palette across a tile. */
-function speckle(ctx, rng, palette, count) {
-  for (let i = 0; i < count; i += 1) {
-    px(ctx, rng.int(0, TILE - 1), rng.int(0, TILE - 1), rng.pick(palette));
+function intoAtlas(dx, dy) {
+  return { x: dx * TILE, y: dy * TILE };
+}
+
+// Seeded speckle — used for dirt, grass sides, etc.
+function speckle(ctx, x, y, seed, count, r, g, b, alpha) {
+  // deterministic pseudo-random from seed+counter
+  let s = (seed + Math.imul(count | 0, 0x9e3779b1)) | 0;
+  s = (s + 0x6d2b79f5) | 0;
+  for (let i = 0; i < count; i++) {
+    s = (s + 0x6d2b79f5) | 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    const v = ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    const px = ((v * 7.252) | 0) % TILE;
+    const py = ((v * 13.371) | 0) % TILE;
+    ctx.fillStyle = alpha != null ? `rgba(${r},${g},${b},${alpha})` : `rgba(${r},${g},${b},0.5)`;
+    ctx.fillRect(x + px, y + py, 1, 1);
   }
 }
 
-/** A short run of pixels, for grass blades, grain and cracks. */
-function stroke(ctx, x, y, dx, dy, length, color) {
-  ctx.fillStyle = color;
-  for (let i = 0; i < length; i += 1) ctx.fillRect(Math.round(x + dx * i), Math.round(y + dy * i), 1, 1);
-}
+// Build the atlas. Called once at bootstrap.
+export function buildAtlas(seed) {
+  atx.clearRect(0, 0, ATLAS_SIZE, ATLAS_SIZE);
+  const rnd = mulberry32(seed + 777);
 
-function drawGrassTop(ctx, rng) {
-  ctx.fillStyle = '#62a94b';
-  ctx.fillRect(0, 0, TILE, TILE);
-  speckle(ctx, rng, ['#579a41', '#6fbb55', '#74c25b', '#4e8f3b'], 60);
-  for (let i = 0; i < 7; i += 1) stroke(ctx, rng.int(1, 14), rng.int(2, 13), 0, -1, rng.int(1, 3), '#83cf66');
-}
-
-function drawGrassSide(ctx, rng) {
-  ctx.fillStyle = '#7c5334';
-  ctx.fillRect(0, 0, TILE, TILE);
-  speckle(ctx, rng, ['#6d472b', '#8b6242', '#5f3d25'], 55);
-  for (let x = 0; x < TILE; x += 1) {
-    const lip = 3 + (rng.chance(0.35) ? 1 : 0) + (rng.chance(0.18) ? 1 : 0);
-    for (let y = 0; y < lip; y += 1) px(ctx, x, y, y === lip - 1 ? '#4c8939' : rng.pick(['#5fa147', '#69ae50', '#559440']));
+  // ---- grass top ----
+  {
+    const p = intoAtlas(0, 0);
+    atx.fillStyle = rgb(120, 168, 74);
+    atx.fillRect(p.x, p.y, TILE, TILE);
+    // green speckle variation
+    for (let i = 0; i < 40; i++) {
+      const v = rnd();
+      const shade = 90 + v * 50;
+      atx.fillStyle = rgb(shade, shade + 40, 50 + v * 30);
+      const px = (v * 12.13) | 0;
+      const py = (v * 19.71) | 0;
+      atx.fillRect(p.x + px, p.y + py, 1, 1);
+    }
+    // a few lighter blades
+    atx.fillStyle = rgb(150, 200, 90);
+    for (let i = 0; i < 12; i++) {
+      const px = (rnd() * 14) | 0;
+      const py = (rnd() * 14) | 0;
+      atx.fillRect(p.x + px, p.y + py, 1, 2);
+    }
+    // faint noise
+    atx.fillStyle = "rgba(0,0,0,0.06)";
+    for (let i = 0; i < 6; i++) {
+      atx.fillRect(p.x + (rnd() * 14) | 0, p.y + (rnd() * 14) | 0, 2, 2);
+    }
   }
-  for (let i = 0; i < 4; i += 1) px(ctx, rng.int(0, 15), 4, '#4c8939');
-}
 
-function drawDirt(ctx, rng) {
-  ctx.fillStyle = '#7d5335';
-  ctx.fillRect(0, 0, TILE, TILE);
-  speckle(ctx, rng, ['#6d472b', '#8c6241', '#5e3d25', '#946b47'], 70);
-  for (let i = 0; i < 5; i += 1) {
-    const x = rng.int(1, 13);
-    const y = rng.int(1, 14);
-    px(ctx, x, y, '#a07a53');
-    px(ctx, x + 1, y, '#6a4529');
+  // ---- grass side (same as dirt but greenish) ----
+  {
+    const p = intoAtlas(1, 0);
+    atx.fillStyle = rgb(158, 124, 78);
+    atx.fillRect(p.x, p.y, TILE, TILE);
+    // darker streaks
+    atx.fillStyle = rgb(120, 96, 60);
+    for (let i = 0; i < 6; i++) {
+      const py = (i * 2.4) | 0;
+      atx.fillRect(p.x, p.y + py, TILE, 1);
+    }
+    // speckle
+    atx.fillStyle = "rgba(80,60,30,0.35)";
+    speckle(atx, p.x, p.y, 0, 30, 60, 40, 20);
   }
-}
 
-function drawStone(ctx, rng) {
-  ctx.fillStyle = '#82868d';
-  ctx.fillRect(0, 0, TILE, TILE);
-  speckle(ctx, rng, ['#75797f', '#8e9298', '#9a9ea4', '#6b6f75'], 80);
-  for (let i = 0; i < 3; i += 1) {
-    let x = rng.int(2, 13);
-    let y = rng.int(2, 12);
-    for (let s = 0; s < rng.int(3, 6); s += 1) {
-      px(ctx, x, y, '#5f636a');
-      x += rng.int(-1, 1);
-      y += 1;
+  // ---- dirt ----
+  {
+    const p = intoAtlas(2, 0);
+    atx.fillStyle = rgb(120, 96, 64);
+    atx.fillRect(p.x, p.y, TILE, TILE);
+    speckle(atx, p.x, p.y, 0, 50, 80, 56, 36);
+    atx.fillStyle = "rgba(60,40,20,0.25)";
+    for (let i = 0; i < 8; i++) {
+      atx.fillRect(p.x + (rnd() * 13) | 0, p.y + (rnd() * 13) | 0, 3, 2);
+    }
+    atx.fillStyle = "rgba(160,130,90,0.2)";
+    for (let i = 0; i < 6; i++) {
+      atx.fillRect(p.x + (rnd() * 14) | 0, p.y + (rnd() * 14) | 0, 2, 2);
+    }
+  }
+
+  // ---- stone ----
+  {
+    const p = intoAtlas(3, 0);
+    atx.fillStyle = rgb(128, 128, 136);
+    atx.fillRect(p.x, p.y, TILE, TILE);
+    atx.fillStyle = rgb(104, 104, 112);
+    for (let i = 0; i < 10; i++) {
+      const px = (rnd() * 14) | 0;
+      const py = (rnd() * 14) | 0;
+      atx.fillRect(p.x + px, p.y + py, 3 + (rnd() * 3) | 0, 2 + (rnd() * 2) | 0);
+    }
+    atx.fillStyle = rgb(150, 150, 158);
+    for (let i = 0; i < 6; i++) {
+      const px = (rnd() * 14) | 0;
+      const py = (rnd() * 14) | 0;
+      atx.fillRect(p.x + px, p.y + py, 2, 2);
+    }
+  }
+
+  // ---- moss ----
+  {
+    const p = intoAtlas(4, 0);
+    atx.fillStyle = rgb(90, 130, 80);
+    atx.fillRect(p.x, p.y, TILE, TILE);
+    atx.fillStyle = rgb(120, 160, 100);
+    for (let i = 0; i < 30; i++) {
+      const v = rnd();
+      const px = (v * 13.11) | 0;
+      const py = (v * 7.73) | 0;
+      atx.fillRect(p.x + px, p.y + py, 2, 1);
+    }
+    atx.fillStyle = rgb(60, 90, 50);
+    for (let i = 0; i < 14; i++) {
+      const v = rnd();
+      const px = (v * 11.43) | 0;
+      const py = (v * 16.29) | 0;
+      atx.fillRect(p.x + px, p.y + py, 1, 2);
+    }
+  }
+
+  // ---- wood side (timber) ----
+  {
+    const p = intoAtlas(5, 0);
+    atx.fillStyle = rgb(150, 110, 68);
+    atx.fillRect(p.x, p.y, TILE, TILE);
+    // planks
+    atx.fillStyle = rgb(120, 88, 52);
+    for (let i = 0; i < 6; i++) {
+      const py = 1 + i * 2;
+      atx.fillRect(p.x, p.y + py, TILE, 1);
+    }
+    atx.fillStyle = rgb(170, 130, 80);
+    for (let i = 0; i < 3; i++) {
+      const py = 2 + i * 4;
+      atx.fillRect(p.x, p.y + py, TILE, 1);
+    }
+    // grain strokes
+    atx.strokeStyle = rgb(100, 72, 44);
+    atx.lineWidth = 1;
+    for (let i = 0; i < 4; i++) {
+      const py = (rnd() * 14) | 0;
+      atx.beginPath();
+      atx.moveTo(p.x + 1, p.y + py);
+      atx.bezierCurveTo(
+        p.x + 5, p.y + py + (rnd() * 2) | 0,
+        p.x + 10, p.y + py - (rnd() * 2) | 0,
+        p.x + 15, p.y + py + (rnd() * 2) | 0
+      );
+      atx.stroke();
+    }
+  }
+
+  // ---- wood top ----
+  {
+    const p = intoAtlas(6, 0);
+    atx.fillStyle = rgb(150, 110, 68);
+    atx.fillRect(p.x, p.y, TILE, TILE);
+    // tree rings (faint)
+    atx.strokeStyle = rgb(120, 88, 52);
+    atx.lineWidth = 1;
+    for (let r = 3; r < 9; r++) {
+      atx.beginPath();
+      atx.arc(p.x + 8, p.y + 8, r, 0, Math.PI * 2);
+      atx.stroke();
+    }
+    // a knot
+    atx.fillStyle = rgb(100, 72, 44);
+    atx.beginPath();
+    atx.arc(p.x + 9, p.y + 7, 2, 0, Math.PI * 2);
+    atx.fill();
+  }
+
+  // ---- leaf (frond) ----
+  {
+    const p = intoAtlas(7, 0);
+    atx.fillStyle = rgb(100, 170, 70);
+    atx.fillRect(p.x, p.y, TILE, TILE);
+    // lighter patches
+    atx.fillStyle = rgb(130, 190, 95);
+    for (let i = 0; i < 14; i++) {
+      const px = (rnd() * 13) | 0;
+      const py = (rnd() * 13) | 0;
+      atx.fillRect(p.x + px, p.y + py, 2, 2);
+    }
+    // darker veins
+    atx.fillStyle = rgb(60, 110, 40);
+    for (let i = 0; i < 6; i++) {
+      const py = (rnd() * 14) | 0;
+      atx.fillRect(p.x, p.y + py, TILE, 1);
+    }
+  }
+
+  // ---- crystal ----
+  {
+    const p = intoAtlas(8, 0);
+    atx.fillStyle = rgb(180, 200, 240);
+    atx.fillRect(p.x, p.y, TILE, TILE);
+    // faceted look
+    atx.fillStyle = rgb(140, 160, 210);
+    atx.beginPath();
+    atx.moveTo(p.x, p.y + 3);
+    atx.lineTo(p.x + 8, p.y + 8);
+    atx.lineTo(p.x, p.y + 13);
+    atx.fill();
+    atx.fillStyle = rgb(210, 225, 250);
+    atx.beginPath();
+    atx.moveTo(p.x + 16, p.y + 3);
+    atx.lineTo(p.x + 8, p.y + 8);
+    atx.lineTo(p.x + 16, p.y + 13);
+    atx.fill();
+    // bright speckle
+    atx.fillStyle = rgb(240, 250, 255);
+    for (let i = 0; i < 5; i++) {
+      const px = (rnd() * 14) | 0;
+      const py = (rnd() * 14) | 0;
+      atx.fillRect(p.x + px, p.y + py, 1, 1);
     }
   }
 }
 
-function drawMoss(ctx, rng) {
-  ctx.fillStyle = '#4c7350';
-  ctx.fillRect(0, 0, TILE, TILE);
-  for (let i = 0; i < 9; i += 1) {
-    const x = rng.int(0, 13);
-    const y = rng.int(0, 13);
-    ctx.fillStyle = rng.pick(['#3f6445', '#587f5a', '#436b48', '#628a63']);
-    ctx.fillRect(x, y, rng.int(1, 3), rng.int(1, 2));
-  }
-  speckle(ctx, rng, ['#6f9a6e', '#365a3b', '#527a54'], 40);
+// A small deterministic PRNG just for texture speckle (keeps Math.random out).
+function mulberry32(seed) {
+  let s = seed | 0;
+  return function () {
+    s = (s + 0x6d2b79f5) | 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }
 
-function drawWoodSide(ctx, rng) {
-  ctx.fillStyle = '#6c4b2f';
-  ctx.fillRect(0, 0, TILE, TILE);
-  for (let x = 0; x < TILE; x += 1) {
-    if (rng.chance(0.3)) {
-      const tone = rng.pick(['#5b3e26', '#7a5837', '#84613d']);
-      for (let y = 0; y < TILE; y += 1) if (rng.chance(0.8)) px(ctx, x, y, tone);
+// ---------- crack overlay ----------
+export const crackCanvas = document.createElement("canvas");
+crackCanvas.width = TILE;
+crackCanvas.height = TILE;
+const crackCtx = crackCanvas.getContext("2d");
+
+export function buildCrackOverlay(seed) {
+  const rnd = mulberry32(seed + 999);
+  crackCtx.clearRect(0, 0, TILE, TILE);
+  crackCtx.fillStyle = "rgba(0,0,0,0)";
+  crackCtx.fillRect(0, 0, TILE, TILE);
+  // a jagged dark line across
+  crackCtx.strokeStyle = "rgba(20,20,20,0.85)";
+  crackCtx.lineWidth = 1.2;
+  crackCtx.beginPath();
+  let cx = 2 + rnd() * 3;
+  let cy = 2 + rnd() * 12;
+  crackCtx.moveTo(cx, cy);
+  while (cx < TILE - 2) {
+    cx += 2 + rnd() * 4;
+    cy += (rnd() - 0.5) * 3;
+    crackCtx.lineTo(cx, cy);
+  }
+  crackCtx.stroke();
+  // a few small cracks
+  crackCtx.strokeStyle = "rgba(40,40,40,0.6)";
+  for (let i = 0; i < 3; i++) {
+    const sx = 3 + rnd() * 8;
+    const sy = 3 + rnd() * 10;
+    crackCtx.beginPath();
+    crackCtx.moveTo(sx, sy);
+    for (let j = 0; j < 3; j++) {
+      crackCtx.lineTo(sx + (rnd() - 0.5) * 5, sy + (rnd() - 0.5) * 5);
     }
-  }
-  for (let i = 0; i < 3; i += 1) {
-    const x = rng.int(1, 14);
-    const y = rng.int(2, 13);
-    ctx.fillStyle = '#4a311d';
-    ctx.fillRect(x, y, 2, 1);
-    px(ctx, x, y + 1, '#8b6a45');
+    crackCtx.stroke();
   }
 }
 
-function drawWoodTop(ctx, rng) {
-  ctx.fillStyle = '#a9824f';
-  ctx.fillRect(0, 0, TILE, TILE);
-  const cx = 7.5;
-  const cy = 7.5;
-  for (let x = 0; x < TILE; x += 1) {
-    for (let y = 0; y < TILE; y += 1) {
-      const d = Math.hypot(x - cx, y - cy);
-      if (Math.abs((d % 3) - 1.2) < 0.55) px(ctx, x, y, '#8a6a40');
-      else if (rng.chance(0.12)) px(ctx, x, y, '#b8905b');
-    }
-  }
-  px(ctx, 7, 7, '#6d5232');
-  px(ctx, 8, 8, '#6d5232');
+// ---------- glow texture (radial) ----------
+export const glowCanvas = document.createElement("canvas");
+glowCanvas.width = TILE;
+glowCanvas.height = TILE;
+const glowCtx = glowCanvas.getContext("2d");
+
+export function buildGlowTexture(seed) {
+  const rnd = mulberry32(seed + 111);
+  glowCtx.clearRect(0, 0, TILE, TILE);
+  const cx = TILE / 2;
+  const cy = TILE / 2;
+  const r = TILE / 2;
+  const grad = glowCtx.createRadialGradient(cx, cy, 0, cx, cy, r);
+  grad.addColorStop(0, "rgba(255,250,220,1)");
+  grad.addColorStop(0.3, "rgba(255,220,140,0.7)");
+  grad.addColorStop(0.7, "rgba(255,180,80,0.2)");
+  grad.addColorStop(1, "rgba(255,160,60,0)");
+  glowCtx.fillStyle = grad;
+  glowCtx.fillRect(0, 0, TILE, TILE);
 }
 
-function drawLeaf(ctx, rng) {
-  ctx.fillStyle = '#3f8247';
-  ctx.fillRect(0, 0, TILE, TILE);
-  speckle(ctx, rng, ['#376f3d', '#4b9452', '#57a35c', '#2f6235'], 90);
-  for (let i = 0; i < 6; i += 1) stroke(ctx, rng.int(1, 14), rng.int(1, 13), 0, 1, rng.int(1, 3), '#64b168');
-  for (let i = 0; i < 5; i += 1) {
-    const x = rng.int(1, 13);
-    const y = rng.int(1, 13);
-    px(ctx, x, y, '#264f2c');
-    px(ctx, x + 1, y, '#264f2c');
-  }
+// ---------- hotbar icons ----------
+export const hotbarIconCanvas = document.createElement("canvas");
+hotbarIconCanvas.width = 32;
+hotbarIconCanvas.height = 32;
+const hbX = hotbarIconCanvas.getContext("2d");
+
+// Block colours (used for isometric icon painting).
+const BLOCK_COLOURS = {
+  dirt: { top: "#b87a4a", side: "#8b5e38", bottom: "#5e3d22" },
+  stone: { top: "#a8a8b0", side: "#7c7c84", bottom: "#56565c" },
+  moss: { top: "#7a9a66", side: "#58764a", bottom: "#3a5030" },
+  timber: { top: "#b08856", side: "#946c3e", bottom: "#6a4c28" },
+  frond: { top: "#88c25a", side: "#5e943a", bottom: "#3e6a26" },
+  crystal: { top: "#d8e0f0", side: "#a0b0d0", bottom: "#7080a0" },
+};
+
+export function paintHotbarIcon(blockId) {
+  hbX.clearRect(0, 0, 32, 32);
+  const c = BLOCK_COLOURS[blockId];
+  if (!c) return;
+  // isometric cube 22px
+  const cx = 16, cy = 18;
+  const s = 8;
+  // top face
+  hbX.fillStyle = c.top;
+  hbX.beginPath();
+  hbX.moveTo(cx, cy - s);
+  hbX.lineTo(cx + s, cy - s / 2);
+  hbX.lineTo(cx, cy);
+  hbX.lineTo(cx - s, cy - s / 2);
+  hbX.closePath();
+  hbX.fill();
+  // left face
+  hbX.fillStyle = c.side;
+  hbX.beginPath();
+  hbX.moveTo(cx - s, cy - s / 2);
+  hbX.lineTo(cx, cy);
+  hbX.lineTo(cx, cy + s / 2);
+  hbX.lineTo(cx - s, cy);
+  hbX.closePath();
+  hbX.fill();
+  // right face
+  hbX.fillStyle = c.bottom;
+  hbX.beginPath();
+  hbX.moveTo(cx, cy);
+  hbX.lineTo(cx + s, cy - s / 2);
+  hbX.lineTo(cx + s, cy + s / 2);
+  hbX.lineTo(cx, cy + s / 2);
+  hbX.closePath();
+  hbX.fill();
+  // outline
+  hbX.strokeStyle = "rgba(0,0,0,0.35)";
+  hbX.lineWidth = 1;
+  hbX.beginPath();
+  hbX.moveTo(cx, cy - s);
+  hbX.lineTo(cx + s, cy - s / 2);
+  hbX.lineTo(cx + s, cy + s / 2);
+  hbX.lineTo(cx, cy + s / 2);
+  hbX.lineTo(cx - s, cy);
+  hbX.lineTo(cx - s, cy - s / 2);
+  hbX.closePath();
+  hbX.stroke();
 }
 
-function drawCrystal(ctx, rng) {
-  ctx.fillStyle = '#43b9cf';
-  ctx.fillRect(0, 0, TILE, TILE);
-  for (let i = 0; i < 8; i += 1) {
-    const x = rng.int(0, 10);
-    const y = rng.int(0, 12);
-    const w = rng.int(2, 5);
-    const tone = rng.pick(['#61d9e9', '#2f9db6', '#8df1fb', '#3fb4c8']);
-    ctx.fillStyle = tone;
-    ctx.beginPath();
-    ctx.moveTo(x, y + w);
-    ctx.lineTo(x + w, y);
-    ctx.lineTo(x + w + 2, y + 3);
-    ctx.lineTo(x + 2, y + w + 2);
-    ctx.closePath();
-    ctx.fill();
-  }
-  speckle(ctx, rng, ['#a5f6ff', '#2a8ea6', '#7be6f3'], 26);
-  px(ctx, 5, 5, '#d8ffff');
-  px(ctx, 6, 6, '#d8ffff');
-}
-
-const TILE_PAINTERS = [
-  drawGrassTop,
-  drawGrassSide,
-  drawDirt,
-  drawStone,
-  drawMoss,
-  drawWoodSide,
-  drawWoodTop,
-  drawLeaf,
-  drawCrystal,
-];
-
-/** Paint the atlas canvas: every tile in its padded cell, with the edge pixel repeated as padding. */
-function paintAtlas() {
-  const canvas = document.createElement('canvas');
-  canvas.width = ATLAS;
-  canvas.height = ATLAS;
-  const ctx = canvas.getContext('2d');
-  ctx.imageSmoothingEnabled = false;
-  TILE_PAINTERS.forEach((paint, index) => {
-    const tileCanvas = document.createElement('canvas');
-    tileCanvas.width = TILE;
-    tileCanvas.height = TILE;
-    const tileCtx = tileCanvas.getContext('2d');
-    paint(tileCtx, createRandom(9001 + index * 131));
-    const cx = (index % GRID) * CELL + PAD;
-    const cy = Math.floor(index / GRID) * CELL + PAD;
-    ctx.drawImage(tileCanvas, cx, cy);
-    // Repeat the tile's border into the padding so mipmaps do not bleed a neighbour's colour.
-    ctx.drawImage(tileCanvas, 0, 0, TILE, 1, cx, cy - PAD, TILE, PAD);
-    ctx.drawImage(tileCanvas, 0, TILE - 1, TILE, 1, cx, cy + TILE, TILE, PAD);
-    ctx.drawImage(tileCanvas, 0, 0, 1, TILE, cx - PAD, cy, PAD, TILE);
-    ctx.drawImage(tileCanvas, TILE - 1, 0, 1, TILE, cx + TILE, cy, PAD, TILE);
-    ctx.drawImage(tileCanvas, 0, 0, 1, 1, cx - PAD, cy - PAD, PAD, PAD);
-    ctx.drawImage(tileCanvas, TILE - 1, 0, 1, 1, cx + TILE, cy - PAD, PAD, PAD);
-    ctx.drawImage(tileCanvas, 0, TILE - 1, 1, 1, cx - PAD, cy + TILE, PAD, PAD);
-    ctx.drawImage(tileCanvas, TILE - 1, TILE - 1, 1, 1, cx + TILE, cy + TILE, PAD, PAD);
+// Output map: block id -> THREE texture from the atlas.
+export function atlasTextures(atlas2D) {
+  // This function runs after the world builds the atlas. It reads blocks from CFG.
+  // Kept here so the mesher can ask for a texture per face.
+  const map = {};
+  const blockKeys = Object.keys(CFG.BLOCKS);
+  blockKeys.forEach((key) => {
+    map[key] = {};
   });
-  return canvas;
+  return map;
 }
-
-/** The UV rectangle of a tile, inset a hair so filtering never samples the padding. */
-export function tileUV(index) {
-  const pad = 0.35 / ATLAS;
-  const x = (index % GRID) * CELL + PAD;
-  const y = Math.floor(index / GRID) * CELL + PAD;
-  return {
-    u0: x / ATLAS + pad,
-    v0: 1 - (y + TILE) / ATLAS + pad,
-    u1: (x + TILE) / ATLAS - pad,
-    v1: 1 - y / ATLAS - pad,
-  };
-}
-
-function paintCracks() {
-  const size = 32;
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d');
-  const rng = createRandom(4242);
-  ctx.strokeStyle = 'rgba(20, 24, 28, 0.92)';
-  ctx.lineCap = 'round';
-  const branch = (x, y, angle, length, width) => {
-    let px0 = x;
-    let py0 = y;
-    ctx.beginPath();
-    ctx.moveTo(px0, py0);
-    for (let i = 0; i < length; i += 1) {
-      angle += rng.range(-0.45, 0.45);
-      px0 += Math.cos(angle) * 2.2;
-      py0 += Math.sin(angle) * 2.2;
-      ctx.lineTo(px0, py0);
-      if (i > 2 && rng.chance(0.2)) branch(px0, py0, angle + rng.range(-1.2, 1.2), Math.floor(length * 0.4), width * 0.6);
-    }
-    ctx.lineWidth = width;
-    ctx.stroke();
-  };
-  for (let i = 0; i < 4; i += 1) branch(16, 16, (i / 4) * Math.PI * 2 + rng.range(-0.4, 0.4), 7, 2.2);
-  return canvas;
-}
-
-function paintGlow() {
-  const size = 64;
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d');
-  const grad = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
-  grad.addColorStop(0, 'rgba(220, 255, 255, 0.95)');
-  grad.addColorStop(0.25, 'rgba(130, 240, 255, 0.55)');
-  grad.addColorStop(0.6, 'rgba(70, 200, 230, 0.18)');
-  grad.addColorStop(1, 'rgba(40, 140, 190, 0)');
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, size, size);
-  return canvas;
-}
-
-function shade(hex, amount) {
-  const r = Math.max(0, Math.min(255, Math.round(((hex >> 16) & 255) * amount)));
-  const g = Math.max(0, Math.min(255, Math.round(((hex >> 8) & 255) * amount)));
-  const b = Math.max(0, Math.min(255, Math.round((hex & 255) * amount)));
-  return `rgb(${r}, ${g}, ${b})`;
-}
-
-/** A small isometric cube for a hotbar slot, shaded by the block's own colour. */
-export function paintIcon(type, size = 40) {
-  const block = BLOCKS[type];
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d');
-  const s = size;
-  const top = [s * 0.5, s * 0.06];
-  const right = [s * 0.94, s * 0.29];
-  const mid = [s * 0.5, s * 0.52];
-  const left = [s * 0.06, s * 0.29];
-  const lowLeft = [s * 0.06, s * 0.73];
-  const lowMid = [s * 0.5, s * 0.96];
-  const lowRight = [s * 0.94, s * 0.73];
-  const face = (points, fill) => {
-    ctx.beginPath();
-    ctx.moveTo(points[0][0], points[0][1]);
-    for (let i = 1; i < points.length; i += 1) ctx.lineTo(points[i][0], points[i][1]);
-    ctx.closePath();
-    ctx.fillStyle = fill;
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(8, 18, 22, 0.5)';
-    ctx.lineWidth = 1;
-    ctx.stroke();
-  };
-  if (!block) return canvas;
-  face([top, right, mid, left], shade(block.color, 1.14));
-  face([left, mid, lowMid, lowLeft], shade(block.color, 0.86));
-  face([mid, right, lowRight, lowMid], shade(block.color, 0.64));
-  const rng = createRandom(type * 77 + 5);
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.24)';
-  for (let i = 0; i < 8; i += 1) ctx.fillRect(Math.round(rng.range(s * 0.18, s * 0.82)), Math.round(rng.range(s * 0.18, s * 0.78)), 2, 2);
-  return canvas;
-}
-
-/** Build every texture once. */
-export function createTextures(renderer) {
-  const atlasCanvas = paintAtlas();
-  const atlas = new THREE.CanvasTexture(atlasCanvas);
-  atlas.magFilter = THREE.NearestFilter;
-  atlas.minFilter = THREE.NearestMipmapLinearFilter;
-  atlas.generateMipmaps = true;
-  atlas.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
-  if ('colorSpace' in atlas) atlas.colorSpace = THREE.SRGBColorSpace;
-  else atlas.encoding = THREE.sRGBEncoding;
-
-  const crackCanvas = paintCracks();
-  const crack = new THREE.CanvasTexture(crackCanvas);
-  crack.magFilter = THREE.NearestFilter;
-  crack.minFilter = THREE.NearestFilter;
-  if ('colorSpace' in crack) crack.colorSpace = THREE.SRGBColorSpace;
-  else crack.encoding = THREE.sRGBEncoding;
-
-  const glow = new THREE.CanvasTexture(paintGlow());
-  if ('colorSpace' in glow) glow.colorSpace = THREE.SRGBColorSpace;
-  else glow.encoding = THREE.sRGBEncoding;
-
-  return { atlas, atlasCanvas, crack, glow };
-}
-
-export { B };

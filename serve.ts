@@ -1,72 +1,101 @@
-// A tiny static server for game/ (Node 22, standard library only), so an entry can be played
-// locally without a build step: `node serve.ts` serves game/ on http://localhost:8080.
-// It sends the MIME types a browser game needs, refuses any path outside game/, and otherwise
-// does nothing clever: this is a development convenience, not a web server for the internet.
-import { createReadStream, statSync } from 'node:fs';
-import { createServer } from 'node:http';
-import { extname, join, normalize, resolve, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
+// Skybreak Isle — tiny static server for `game/` on port 8080.
+// Node standard library only. Refuses paths outside `game/`.
 
-const root = resolve(fileURLToPath(new URL('./game', import.meta.url)));
-const args = process.argv.slice(2);
-const portIndex = args.indexOf('--port');
-const requested = portIndex === -1 ? 8080 : Number(args[portIndex + 1]);
-const port = Number.isInteger(requested) && requested > 0 && requested < 65536 ? requested : 8080;
+import { createServer } from "node:http";
+import { readFileSync, statSync, existsSync } from "node:fs";
+import { resolve, normalize, relative, isAbsolute } from "node:path";
+import { dirname } from "node:path";
 
-const MIME: Record<string, string> = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.mjs': 'text/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.gif': 'image/gif',
-  '.webp': 'image/webp',
-  '.svg': 'image/svg+xml',
-  '.ico': 'image/x-icon',
-  '.woff2': 'font/woff2',
-  '.glb': 'model/gltf-binary',
-  '.gltf': 'model/gltf+json',
-  '.bin': 'application/octet-stream',
-  '.wasm': 'application/wasm',
-  '.wav': 'audio/wav',
-  '.mp3': 'audio/mpeg',
-  '.ogg': 'audio/ogg',
-  '.txt': 'text/plain; charset=utf-8',
-};
+const GAME_DIR = resolve("/home/hatch/workspace/makefun/skybreak-isle", "game");
+const PORT = 8080;
 
-createServer((request, response) => {
-  const url = new URL(request.url ?? '/', 'http://localhost');
-  let pathname: string;
+const server = createServer((req, res) => {
+  // Only GET.
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    res.statusCode = 405;
+    res.end("Method Not Allowed");
+    return;
+  }
+
+  // Build a safe path inside game/.
+  const decoded = decodeURIComponent(req.url || "/");
+  const trimmed = decoded.split("?")[0].split("#")[0];
+  // Strip any leading slashes so resolve() keeps us inside game/.
+  let path = trimmed.replace(/^\/+/g, "");
+  if (path === "" || path === "/") path = "index.html";
+
+  // Normalize and resolve against game/.
+  const base = GAME_DIR;
+  const joined = resolve(base, path);
+  const rel = relative(base, joined);
+
+  // Refuse if the resolved path escapes game/.
+  if (rel.startsWith("..") || rel === "") {
+    res.statusCode = 403;
+    res.end("Forbidden");
+    return;
+  }
+
+  // Stat the file; refuse directories.
+  let filePath = joined;
   try {
-    pathname = decodeURIComponent(url.pathname);
-  } catch {
-    response.writeHead(400).end('bad request');
+    const st = statSync(filePath);
+    if (st.isDirectory()) {
+      // Try index.html inside.
+      filePath = resolve(filePath, "index.html");
+      statSync(filePath);
+    }
+  } catch (_) {
+    res.statusCode = 404;
+    res.end("Not Found");
     return;
   }
-  if (pathname.endsWith('/')) pathname += 'index.html';
-  const file = resolve(join(root, normalize(pathname)));
-  if (file !== root && !file.startsWith(root + sep)) {
-    response.writeHead(403).end('forbidden');
-    return;
-  }
-  let size: number;
-  try {
-    const stats = statSync(file);
-    if (!stats.isFile()) throw new Error('not a file');
-    size = stats.size;
-  } catch {
-    response.writeHead(404).end('not found');
-    return;
-  }
-  response.writeHead(200, {
-    'content-type': MIME[extname(file).toLowerCase()] ?? 'application/octet-stream',
-    'content-length': size,
-    'cache-control': 'no-store',
+
+  // Serve with a simple content-type map.
+  const ext = filePath.split(".").pop();
+  const mime = {
+    html: "text/html; charset=utf-8",
+    js: "application/javascript; charset=utf-8",
+    mjs: "application/javascript; charset=utf-8",
+    css: "text/css; charset=utf-8",
+    json: "application/json",
+    png: "image/png",
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    gif: "image/gif",
+    svg: "image/svg+xml",
+    ico: "image/x-icon",
+    wasm: "application/wasm",
+    otf: "font/otf",
+    ttf: "font/ttf",
+    woff: "font/woff",
+    woff2: "font/woff2",
+  };
+  const contentType = mime[ext] || "application/octet-stream";
+
+  res.statusCode = 200;
+  res.setHeader("Content-Type", contentType);
+  res.setHeader("Cache-Control", "no-cache");
+  readFile(filePath, (err, buf) => {
+    if (err) {
+      res.statusCode = 500;
+      res.end("Internal Server Error");
+      return;
+    }
+    res.end(buf);
   });
-  createReadStream(file).pipe(response);
-}).listen(port, '127.0.0.1', () => {
-  console.log(`game/ is on http://localhost:${port}`);
 });
+
+function readFile(path, cb) {
+  try {
+    const buf = readFileSync(path);
+    cb(null, buf);
+  } catch (e) {
+    cb(e);
+  }
+}
+
+server.listen(PORT, () => {
+  console.log(`Skybreak Isle serving game/ on http://localhost:${PORT}`);
+});
+

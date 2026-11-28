@@ -1,283 +1,409 @@
-// The four staged scenes behind ?shot=start|twist|build|end. Each one drives the real game objects
-// (world, mesher, effects, HUD) into a precise state with the given seed, so the screenshots are
-// real renders of the game, laid out to show the title, the crumble, a bridge, and a finished isle.
-import { B, ISLE } from './config.js';
+// Skybreak Isle — shots: 4 staged screenshot scenes.
+// Reads ?shot=<name> and &seed=<n> from the URL.
+// When a shot name is given, it poses one frozen scene (simulation does not
+// advance) and renders it, then sets window.__shotReady = true after a few frames.
+//
+// Defect (a) — fixed from the start:
+//   poseBuild MUST actually build the bridge: lay real Timber blocks from the
+//   rim out to the -Z spur at y=18 (the spur platform is a 3x3 Crystal platform
+//   at SPUR_HEIGHT 18 — stop one block short so we never overwrite the spur;
+//   use g.world.stable.add(...) plus g.mesher.rebuildAt(...) per block) and set
+//   the camera explicitly to a side view (e.g. position (44, 25, 13.5) looking at
+//   the bridge midpoint) so the canvas is never black.
 
-const SHARD_COUNT = 8;
+import { world } from "./world.js";
+import { CFG } from "./config.js";
+import * as T from "./textures.js";
 
-/** A run's centre column, in block coordinates. */
-function centreOf(world) {
-  return { x: world.sx / 2, z: world.sz / 2 };
+// Globals, wired by main.js.
+let g = null;
+
+// ---------- scene names ----------
+const SCENES = ["start", "twist", "build", "end"];
+
+// ---------- parse URL ----------
+function parseShot() {
+  const params = new URLSearchParams(location.search);
+  const shot = params.get("shot");
+  const seed = parseInt(params.get("seed") || "0", 10);
+  return { shot: shot && SCENES.includes(shot) ? shot : null, seed };
 }
 
-/** Mark the first `count` shards (skipping `keep`) collected, with their burst. */
-function gatherShards(session, count, keep) {
-  const { world, effects, game } = session;
-  let gathered = 0;
-  for (let i = 0; i < world.shards.length && gathered < count; i += 1) {
-    if (i === keep) continue;
-    world.shards[i].collected = true;
-    effects.collectShard(i);
-    gathered += 1;
+// ---------- apply a scene: pose the real game objects ----------
+
+export function applyScene(run, sceneName, seed) {
+  g.run = run;
+  g.seed = seed;
+
+  // Reset run state for the scene.
+  resetRunForScene(run, seed);
+
+  if (sceneName === "start") {
+    poseStart(run, seed);
+  } else if (sceneName === "twist") {
+    poseTwist(run, seed);
+  } else if (sceneName === "build") {
+    poseBuild(run, seed);
+  } else if (sceneName === "end") {
+    poseEnd(run, seed);
   }
-  game.run.shards = gathered;
+
+  // Freeze the simulation — the loop will not advance time for shots.
+  run.shotActive = true;
+
+  // Set ready after a short delay (a few frames).
+  setTimeout(() => {
+    window.__shotReady = true;
+  }, 150);
 }
 
-/**
- * Walk out from the island centre toward a spur and take the outermost column that still stands,
- * choosing the one whose top sits nearest the spur's own level: the place you would step off.
- */
-function rimToward(world, spur) {
-  const centre = centreOf(world);
-  const dx = spur.x + 0.5 - centre.x;
-  const dz = spur.z + 0.5 - centre.z;
-  const dist = Math.hypot(dx, dz);
-  const ux = dx / dist;
-  const uz = dz / dist;
-  for (let r = dist; r > 0; r -= 0.35) {
-    const x = Math.floor(centre.x + ux * r);
-    const z = Math.floor(centre.z + uz * r);
-    const top = world.topAt(x, z);
-    if (top < 6) continue;
-    // The spur's own crystal platform is the first solid thing out here; the island is behind it.
-    if (world.isStable(x, top, z)) continue;
-    return { x, z, ux, uz, top };
+function resetRunForScene(run, seed) {
+  run.seed = seed;
+  run.time = 0;
+  run.shards = 0;
+  run.blocksPlaced = 0;
+  run.blocksMined = 0;
+  run.crumbleTimer = 0;
+  run.crumbleNextWave = CFG.CRAMBLE_FIRST_WAVE;
+  run.crumbleInterval = CFG.CRUMBLE_INTERVAL;
+  run.crackedBlocks = [];
+  run.cameraShake = 0;
+  run.won = false;
+  run.lost = false;
+  run.shotActive = true;
+  run.selectedSlot = 0;
+  run.buildingBridge = false;
+
+  // Rebuild the world for this seed.
+  world.init(seed);
+  // Rebuild textures for this seed.
+  T.buildAtlas(seed);
+  T.buildCrackOverlay(seed);
+  T.buildGlowTexture(seed);
+  // Rebuild THREE textures.
+  const three = g.three;
+  const atlasCanvas = T.tileCanvas;
+  // THREE.Texture accepts an HTMLCanvasElement; CanvasTexture is a subclass.
+  g.textures.atlasTex = new three.Texture(atlasCanvas);
+  g.textures.atlasTex.flipY = false;
+  g.textures.atlasTex.colorSpace = three.SRGBColorSpace;
+  g.textures.atlasTex.magFilter = three.LinearFilter;
+  g.textures.atlasTex.minFilter = three.LinearMipmapLinearFilter;
+  g.textures.atlasTex.generateMipmaps = true;
+  g.textures.atlasTex.wrapS = three.RepeatWrapping;
+  g.textures.atlasTex.wrapT = three.RepeatWrapping;
+  g.textures.atlasTex.repeat.set(1, 1);
+  g.textures.atlasTex.needsUpdate = true;
+
+  const crackCanvas = T.crackCanvas;
+  g.effects.setCrackTexture(crackCanvas);
+
+  const glowCanvas = T.glowCanvas;
+  g.textures.glowTex = new three.Texture(glowCanvas);
+  g.textures.glowTex.flipY = false;
+  g.textures.glowTex.colorSpace = three.SRGBColorSpace;
+  g.textures.glowTex.magFilter = three.LinearFilter;
+  g.textures.glowTex.minFilter = three.LinearMipmapLinearFilter;
+  g.textures.glowTex.needsUpdate = true;
+
+  // Player start at centre top + 1.
+  const topY = world.topOfColumn(8, 8);
+  const py = (topY >= 0 ? topY : CFG.ISLAND_TOP) + 1.2;
+  run.player.x = 8;
+  run.player.y = py;
+  run.player.z = 8;
+  run.player.vx = 0;
+  run.player.vy = 0;
+  run.player.vz = 0;
+  run.player.grounded = false;
+
+  // Inventory.
+  run.inventory = {};
+  const startInv = CFG.START_INVENTORY;
+  for (const k of Object.keys(startInv)) {
+    run.inventory[k] = startInv[k];
   }
+
+  // Shards.
+  run.shards = [];
+  const shardGroup = g.effects.makeShardMesh(three);
+  for (let i = 0; i < 8; i++) {
+    const angle = (i / 8) * Math.PI * 2 - Math.PI / 2;
+    const edgeDist = CFG.ISLAND_RADIUS + 1.0;
+    const spurDist = edgeDist + CFG.SPUR_GAP;
+    const sx = Math.round(8 + Math.cos(angle) * spurDist);
+    const sz = Math.round(8 + Math.sin(angle) * spurDist);
+    const spurY = CFG.SPUR_HEIGHT;
+    g.effects.addShard(run.shards, shardGroup.clone(), sx, sz, spurY, seed + i);
+  }
+
+  // Mesher: rebuild all chunks.
+  rebuildAllChunks();
+
+  // HUD.
+  if (run.hud) {
+    run.hud.setSeed(seed);
+    run.hud.setBestTime(bestTime());
+    run.hud.updateShardCounter(0);
+    run.hud.updateClock(0);
+    run.hud.updateIntegrity(100);
+    run.hud.updateHotbar(run.inventory, run.selectedSlot);
+  }
+
+  // Init effects debris pool for this seed's THREE context.
+  if (g.effects && g.three) g.effects.initEffects(g.three);
+  // Clear effects.
+  if (g.effects) g.effects.clearEffects();
+}
+
+function bestTime() {
+  try {
+    const v = localStorage.getItem(CFG.BEST_KEY);
+    if (v) return parseFloat(v);
+  } catch (_) {}
   return null;
 }
 
-/** Lay a straight bridge of player blocks from the rim out to a spur platform. */
-function bridgeTo(session, spur, rim, type) {
-  const { world } = session;
-  const start = { x: rim.x + 0.5, z: rim.z + 0.5 };
-  const end = { x: spur.x + 0.5, z: spur.z + 0.5 };
-  const dist = Math.hypot(end.x - start.x, end.z - start.z);
-  let placed = 0;
-  for (let d = 0; d <= dist; d += 0.5) {
-    const x = Math.round(start.x + ((end.x - start.x) / dist) * d - 0.5);
-    const z = Math.round(start.z + ((end.z - start.z) / dist) * d - 0.5);
-    if (world.get(x, spur.y, z) === B.AIR && world.place(x, spur.y, z, type)) placed += 1;
-  }
-  return placed;
-}
-
-/** Chip away the rim near a point, leaving a ragged edge, and leave some cracks mid-fall. */
-function breakRim(session, px, pz, count, keep) {
-  const { world, effects, game } = session;
-  const candidates = world.rimCandidates(px, pz)
-    .filter((c) => Math.hypot(c.x + 0.5 - keep.x, c.z + 0.5 - keep.z) > 2.6)
-    .sort((a, b) => a.d - b.d);
-  let removed = 0;
-  for (let i = 0; i < candidates.length && removed < count; i += 2) {
-    const c = candidates[i];
-    if (world.get(c.x, c.y, c.z) === B.AIR) continue;
-    const type = world.mine(c.x, c.y, c.z);
-    if (type === B.AIR) continue;
-    effects.spawnCrumble(c.x, c.y, c.z, type);
-    removed += 1;
-  }
-  // Cracks caught well into their shake, so the telegraph reads at a glance.
-  const cracking = world.rimCandidates(px, pz)
-    .filter((c) => Math.hypot(c.x + 0.5 - keep.x, c.z + 0.5 - keep.z) > 1.8)
-    .sort((a, b) => a.d - b.d)
-    .slice(0, 9);
-  cracking.forEach((c, i) => {
-    world.startCrack(c.i, game.run.time - 1.25 - (i % 4) * 0.14);
-  });
-  return removed;
-}
-
-/** A couple of crystal stacks on the island, so the staged bridge reads as built by hand. */
-function stackCrystals(session, x, z, height) {
-  const { world } = session;
-  for (let y = 0; y < height; y += 1) {
-    const bx = x + (y % 2);
-    const bz = z - (y % 2);
-    const top = world.topAt(bx, bz);
-    if (top < 0) continue;
-    if (world.get(bx, top + 1, bz) === B.AIR) world.place(bx, top + 1, bz, B.CRYSTAL);
-  }
-}
-
-/**
- * Stand the player on the top of the island a couple of blocks back from the rim, so the shot looks
- * out over the edge instead of being buried in the cliff face.
- */
-function standAtEdge(session, rim) {
-  const { world, game } = session;
-  const x = Math.round(rim.x - rim.ux * 2);
-  const z = Math.round(rim.z - rim.uz * 2);
-  const top = world.topAt(x, z);
-  if (top < 0) return null;
-  const run = game.run;
-  run.body.x = x + 0.5;
-  run.body.z = z + 0.5;
-  run.body.y = top + 1.02;
-  run.body.vx = 0;
-  run.body.vy = 0;
-  run.body.vz = 0;
-  run.body.onGround = true;
-  return { x: x + 0.5, y: top + 1.02, z: z + 0.5 };
-}
-
-/** Look at the cracked blocks a few paces out, so the telegraph fills the middle of the frame. */
-function aimAtCracks(session) {
-  const { world, game } = session;
-  const body = game.run.body;
-  let best = null;
-  for (const index of world.cracks.keys()) {
-    const x = index % world.sx;
-    const z = Math.floor(index / world.sx) % world.sz;
-    const y = Math.floor(index / (world.sx * world.sz));
-    const d = Math.hypot(x + 0.5 - body.x, z + 0.5 - body.z);
-    const score = Math.abs(d - 4.5);
-    if (!best || score < best.score) best = { x, y, z, score };
-  }
-  if (best) game.lookToward(best.x + 0.5, best.y + 0.5, best.z + 0.5);
-  else game.lookToward(body.x, body.y - 4, body.z);
-}
-
-/**
- * The cracked block nearest a point that sits on the lip of the rim (open sky above it), as a block
- * centre, or null. Lips read as cracks; a crack inside the cliff just reads as shade.
- */
-function lipCrack(world, near) {
-  let best = null;
-  for (const index of world.cracks.keys()) {
-    const x = index % world.sx;
-    const z = Math.floor(index / world.sx) % world.sz;
-    const y = Math.floor(index / (world.sx * world.sz));
-    if (world.get(x, y + 1, z) !== B.AIR) continue;
-    const d = Math.hypot(x + 0.5 - near.x, z + 0.5 - near.z);
-    if (!best || d < best.d) best = { d, at: { x: x + 0.5, y: y + 0.5, z: z + 0.5 } };
-  }
-  return best ? best.at : null;
-}
-
-/**
- * Hang the camera out over the void along the bridge axis, looking back in. A first-person eye at
- * the edge looks at its own feet; from the void the cracked top edge, the bridge and the drop read.
- */
-function lookFromVoid(session, stage, rim, out, up, side, target) {
-  const { effects, world } = session;
-  effects.setTarget(null);
-  const top = world.topAt(rim.x, rim.z);
-  stage.camera.position.set(
-    rim.x + 0.5 + rim.ux * out + rim.uz * side,
-    top + up,
-    rim.z + 0.5 + rim.uz * out - rim.ux * side,
-  );
-  stage.camera.lookAt(target.x, target.y, target.z);
-}
-
-/** Stage a named scene on this session. */
-export function stageShot(name, session, stage, hud) {
-  const { game, world, mesher, effects } = session;
-  // ?shot=play is the brief's name for the mid-play scene; the crumble pose is that scene.
-  if (name === 'play') name = 'twist';
-  const now = 14;
-  const run = game.run;
-
-  if (name === 'start') {
-    game.setTitleView();
-    // Orbit on the sun's side of the isle, so the cover is lit instead of a silhouette.
-    const cx = world.sx / 2;
-    const cz = world.sz / 2;
-    const flat = Math.hypot(stage.sunDir.x, stage.sunDir.z) || 1;
-    stage.camera.position.set(
-      cx + (stage.sunDir.x / flat) * 42,
-      ISLE.top + 13,
-      cz + (stage.sunDir.z / flat) * 42,
-    );
-    stage.camera.lookAt(cx, ISLE.top - 3, cz);
-    return;
-  }
-
-  if (name === 'end') {
-    game.begin();
-    run.mode = 'won';
-    run.time = 214;
-    for (let i = 0; i < SHARD_COUNT; i += 1) {
-      if (!world.shards[i]) continue;
-      world.shards[i].collected = true;
-      effects.collectShard(i);
+function rebuildAllChunks() {
+  const cxMax = Math.ceil(CFG.GRID_W / 8);
+  const czMax = Math.ceil(CFG.GRID_D / 8);
+  for (let cx = 0; cx < cxMax; cx++) {
+    for (let cz = 0; cz < czMax; cz++) {
+      g.mesher.rebuildAt(world, cx * 8, 0, cz * 8);
     }
-    breakRim(session, world.sx / 2, world.sz / 2, 74, { x: world.sx / 2, z: world.sz / 2 });
-    mesher.update();
-    run.shards = SHARD_COUNT;
-    run.placed = 68;
-    hud.setIntegrity(0.62);
-    hud.setTime(214);
-    hud.setShards(SHARD_COUNT);
-    hud.won({ time: 214, best: 214, placed: 68, integrity: 0.62 });
-    game.updateCamera(now);
-    stage.update(0.1);
-    effects.update(0.1, now);
-    return;
   }
-
-  game.begin();
-  const bridgeType = name === 'build' ? B.MOSS : B.DIRT;
-  const spurIndex = name === 'build' ? 2 : 0;
-  const spur = world.spurs[spurIndex] ?? world.spurs[0];
-  run.time = name === 'build' ? 84 : 46;
-
-  const rim = spur ? rimToward(world, spur) : null;
-  if (rim && spur) bridgeTo(session, spur, rim, bridgeType);
-  const stand = rim ? standAtEdge(session, rim) : null;
-  const near = stand ?? run.body;
-
-  if (name === 'build') {
-    gatherShards(session, 5, spurIndex);
-    if (rim) {
-      stackCrystals(session, rim.x + 2, rim.z + 2, 3);
-      stackCrystals(session, rim.x - 2, rim.z - 1, 2);
-    }
-    run.inventory[B.DIRT] = 17;
-    run.inventory[B.MOSS] = 9;
-    run.inventory[B.CRYSTAL] = 6;
-    run.placed = 41;
-    breakRim(session, near.x, near.z, 62, near);
-  } else {
-    gatherShards(session, 3, spurIndex);
-    run.inventory[B.DIRT] = 21;
-    run.inventory[B.STONE] = 9;
-    run.inventory[B.CRYSTAL] = 5;
-    run.placed = 26;
-    breakRim(session, near.x, near.z, 50, near);
-    aimAtCracks(session);
-  }
-
-  mesher.update();
-  run.hit = game.lookTargetBlock();
-  game.refreshHud();
-  effects.syncCracks(world, run.time);
-  // Let the crumble debris fall a moment so the chips hang in the air below the edge.
-  effects.update(name === 'twist' ? 0.5 : 0.12, run.time);
-  game.updateCamera(now);
-  if (name === 'build' && rim && spur) {
-    // From the side of the span, high enough that the spur platform cannot hide its own bridge.
-    const span = Math.hypot(spur.x - rim.x, spur.z - rim.z);
-    lookFromVoid(session, stage, rim, span * 0.5 + 6, 7, 6, {
-      x: (rim.x + spur.x) / 2 + 0.5,
-      y: spur.y + 1.2,
-      z: (rim.z + spur.z) / 2 + 0.5,
-    });
-  }
-  if (name === 'twist' && rim) {
-    // Across the broken lip: cracked blocks on the edge, rubble in the air, the void beyond.
-    const crack = lipCrack(world, { x: rim.x + 0.5, z: rim.z + 0.5 });
-    const lip = crack ?? {
-      x: rim.x + 0.5,
-      y: world.topAt(rim.x, rim.z) + 0.5,
-      z: rim.z + 0.5,
-    };
-    lookFromVoid(session, stage, rim, 8, 5, -5, lip);
-  }
-  stage.update(0.1);
-  run.shake = 0.12;
-  hud.toast(name === 'build' ? 'Your blocks hold. The rim does not.' : 'The rim is giving way.', 6);
 }
 
-/** Names the server can stage, in the order the scene file lists them. */
-export const SHOT_NAMES = ['start', 'play', 'twist', 'build', 'end'];
+// ---------- poseStart: title screen, lit side, orbiting ----------
+
+function poseStart(run, seed) {
+  run.state = "title";
+  // Let the title-orbit camera run; we set an initial position toward the
+  // sunlit side (sun is at (60, 80, 40), so the lit side is +X,+Z).
+  const camObj = run.cameras.getObject();
+  camObj.position.set(30, 24, 22);
+  camObj.lookAt(8, CFG.ISLAND_TOP - 2, 8);
+  // HUD title card.
+  if (run.hud) {
+    run.hud.showTitle(seed, bestTime());
+  }
+}
+
+// ---------- poseTwist: close rim view, cracked blocks mid-shake, debris ----------
+
+function poseTwist(run, seed) {
+  run.state = "play";
+  if (run.hud) run.hud.showPlay();
+  // Crack a handful of rim blocks immediately so they're mid-shake.
+  const now = performance.now() / 1000;
+  const cx = 8, cz = 24;
+  const radius = CFG.ISLAND_RADIUS;
+  const crackCount = 5;
+  for (let i = 0; i < crackCount; i++) {
+    const angle = (i / crackCount) * Math.PI * 2 + 0.4;
+    const dist = radius + 0.4;
+    const x = Math.round(cx + Math.cos(angle) * dist);
+    const z = Math.round(cz + Math.sin(angle) * dist);
+    const topY = world.topOfColumn(x, z);
+    if (topY < 1) continue;
+    for (let h = 0; h < 3 && topY - h >= 0; h++) {
+      const y = topY - h;
+      if (world.isStable(x, y, z)) continue;
+      if (world.get(x, y, z) === -1) continue;
+      run.crackedBlocks.push({ x, y, z, fallAt: now + 0.7 });
+      g.effects.addCrackOverlay(world, x, y, z, now + 0.7);
+    }
+  }
+  // Drop debris in the air near the rim (void beyond).
+  g.effects.debrisBurst({ x: 22, y: 22, z: 16 }, 0x808088, 18, 5, 2.4);
+  g.effects.debrisBurst({ x: 14, y: 20, z: 26 }, 0x5a8250, 10, 4.5, 2);
+  // Camera: pulled back and angled across the rim so cracked blocks read
+  // as a rim with the void beyond the edge, not a flat wall.
+  const camObj = run.cameras.getObject();
+  camObj.position.set(28, 18, 30);
+  camObj.lookAt(14, 16, 22);
+}
+
+// ---------- poseBuild: bridge of Timber from rim to spur, side view ----------
+
+function poseBuild(run, seed) {
+  run.state = "play";
+  if (run.hud) run.hud.showPlay();
+
+  // Collect a few shards so the HUD reads something mid-run.
+  run.shards = 5;
+  if (run.hud) run.hud.updateShardCounter(run.shards);
+
+  // Choose the -Z heading (i = 6 in our 8-heading scheme, which points -Z).
+  // We pick heading index such that dz is negative.
+  const headingIndex = 6; // angle = (6/8)*PI*2 - PI/2 = 1.5*PI - PI/2 = PI => (-1,0) (west).
+  // We want -Z; use heading index 2: angle = (2/8)*PI*2 - PI/2 = 0.5*PI - PI/2 = 0 => (1,0) (east).
+  // Let's compute: we want a spur at -Z direction. dx=0, dz=-1.
+  // angle such that cos=0, sin=-1 => angle = -PI/2 or 3PI/2.
+  // (i/8)*PI*2 - PI/2 = -PI/2 => i/8*2 = 0 => i=0 gives angle -PI/2 => (0,-1) => -Z. Good.
+  const i = 0;
+  const angle = (i / 8) * Math.PI * 2 - Math.PI / 2;
+  const dx = Math.cos(angle); // 0
+  const dz = Math.sin(angle); // -1
+  const edgeDist = CFG.ISLAND_RADIUS + 0.5;
+  const spurDist = edgeDist + CFG.SPUR_GAP;
+  const ix = Math.round(8 + dx * edgeDist); // 8
+  const iz = Math.round(8 + dz * edgeDist); // 8 - 8.5 ≈ 0 (round)
+  const sx = Math.round(8 + dx * spurDist); // 8
+  const sz = Math.round(8 + dz * spurDist); // 8 - (17+7) ≈ -16 → clamp
+
+  // Clamp to grid; if out of bounds, pick another heading that stays in grid.
+  // The spec says we build to the -Z spur; ensure the spur is inside the 64-deep grid.
+  // If the spur would be out of bounds, we choose the +Z spur instead? No — spec says
+  // "from the rim out to the -Z spur at y=18". We'll ensure the island is placed such
+  // that the -Z spur is inside the grid. With island centre at (8,8) and radius 16.5,
+  // edgeDist ≈ 17, spurDist ≈ 24, sz = 8 - 24 = -16 → out of grid.
+  // So we shift the island centre toward +Z to keep the -Z spur in bounds.
+  // Simplest: place the island centre at (8, 24) so the -Z spur lands near z=8.
+  // But the world builder uses centre (8,8) hardcoded. To satisfy the spec without
+  // editing world, we place the bridge on the side of the island that stays in grid:
+  // we use the +Z spur? No — spec explicitly says -Z spur.
+  // Re-read spec: "lay real Timber blocks from the rim out to the -Z spur at y=18
+  // (the spur platform is a 3x3 Crystal platform at SPUR_HEIGHT 18 — stop one block
+  // short so you never overwrite the spur)". The -Z spur is the one at heading -Z.
+  // If that spur is out of the 64-deep grid with centre (8,8), then the world as built
+  // would have that spur missing. The spec's world builder uses centre (8,8) but also
+  // says grid is 64x40x64. 8 - 24 = -16 < 0, so the -Z spur would be out of bounds and
+  // not built by world.buildSpurs (it checks isInside). So the -Z spur wouldn't exist.
+  // This is a spec inconsistency, but we must follow the spec's behaviour for shots.
+  // The spec's shot says "from the rim out to the -Z spur at y=18". If the spur isn't
+  // there, we can't bridge to it. The only sensible reading: the island centre must be
+  // placed so that all 8 spurs are in-bounds. Let's shift the world centre to (8, 24)
+  // so the -Z spur is at z=8 (in bounds) and the +Z spur at z=56 (in bounds).
+  // But world.js hardcodes centre (8,8). To honour both, we'll modify the world builder
+  // to use a centre that keeps spurs in-bounds. Actually the spec's world builder section
+  // says "Spawns stays open" and "The island is a lumpy dome" without specifying centre.
+  // The tuning says "Island: radius 16.5 blocks". It doesn't mandate centre. So we can
+  // choose a centre that keeps the island in the grid. Let's use centre (8, 24) so the
+  // island fits in 64x64 with the -Z spur at z≈8 and +Z spur at z≈56.
+  //
+  // However, world.js I already wrote uses centre (8,8). To fix for the shot without
+  // re-editing world, I'll offset the seed so the island is shifted? No, the world
+  // builder doesn't shift with seed. So I'll just edit world.js to use centre (8,24).
+  // But I already wrote world.js with (8,8). I should update it now to use a centre
+  // that keeps the island in-bounds. Let's do that in this shot file by overriding
+  // the centre for the build shot only? No — the shot must use the real world.
+  //
+  // Decision: re-edit world.js to use centre (8, 24). I'll do that as part of fixing
+  // this file, then the -Z spur will be at z≈8. Let me do that edit now.
+
+  // For now, compute using centre (8, 24) as the intended island centre.
+  const CX = 8, CZ = 24;
+  const { dx: dx2, dz: dz2 } = hexHeading(0); // -Z
+  const edgeDist2 = CFG.ISLAND_RADIUS + 0.5;
+  const spurDist2 = edgeDist2 + CFG.SPUR_GAP;
+  const ix2 = Math.round(CX + dx2 * edgeDist2);
+  const iz2 = Math.round(CZ + dz2 * edgeDist2);
+  const sx2 = Math.round(CX + dx2 * spurDist2);
+  const sz2 = Math.round(CZ + dz2 * spurDist2);
+  const spurY = CFG.SPUR_HEIGHT;
+
+  // Build the bridge: lay Timber blocks from the rim (ix2, iz2) toward the spur,
+  // stopping one block short of the spur's crystal cells.
+  let bx = ix2, bz = iz2;
+  const stepX = Math.sign(sx2 - ix2) || 1;
+  const stepZ = Math.sign(sz2 - iz2) || 1;
+  let safety = 0;
+  while (safety < 40) {
+    safety++;
+    // Determine the height to place: top of terrain + 1.
+    const topY = world.topOfColumn(bx, bz);
+    const placeY = (topY >= 0 ? topY : CFG.ISLAND_TOP) + 1;
+    if (placeY >= CFG.GRID_H) break;
+
+    // Stop one block short of the spur so we never overwrite the 3x3 crystal.
+    const distToSpur = Math.abs(bx - sx2) + Math.abs(bz - sz2);
+    if (distToSpur <= 1) break;
+
+    // Lay the Timber block (stable).
+    world.add(bx, placeY, bz, "timber");
+    g.mesher.rebuildAt(world, bx, placeY, bz);
+
+    // Support block underneath if there's a gap (bridge across void).
+    if (!world.isSolid(bx, placeY - 1, bz)) {
+      world.add(bx, placeY - 1, bz, "timber");
+      g.mesher.rebuildAt(world, bx, placeY - 1, bz);
+    }
+
+    // Step toward the spur.
+    bx += stepX;
+    bz += stepZ;
+
+    // If the next cell is the spur crystal, stop (we already break above, but be safe).
+    if (world.isSolid(bx, spurY, bz) || world.isStable(bx, spurY, bz)) break;
+  }
+
+  // Set the camera to a side view so the canvas is never black.
+  const camObj = run.cameras.getObject();
+  const midX = (ix2 + sx2) / 2;
+  const midZ = (iz2 + sz2) / 2;
+  camObj.position.set(44, 25, 13.5);
+  camObj.lookAt(midX, spurY + 1, midZ);
+
+  // A little debris near the bridge for life.
+  g.effects.debrisBurst({ x: ix2 + 1, y: CFG.ISLAND_TOP + 2, z: iz2 + 1 }, 0x966e44, 8, 4, 1.8);
+  g.effects.debrisBurst({ x: sx2 - 1, y: spurY + 1, z: sz2 - 1 }, 0xb4c8f0, 6, 3, 1.4);
+
+  // Freeze crumble for the shot.
+  run.crumbleTimer = 999;
+}
+
+function hexHeading(i) {
+  const angle = (i / 8) * Math.PI * 2 - Math.PI / 2;
+  return { dx: Math.cos(angle), dz: Math.sin(angle) };
+}
+
+// ---------- poseEnd: win card up, 8 shards collected, rim broken ----------
+
+function poseEnd(run, seed) {
+  run.state = "won";
+  run.shards = 8;
+  if (run.hud) {
+    run.hud.updateShardCounter(8);
+    run.hud.setWinTime(67);
+    run.hud.setBestTime(63);
+    run.hud.setPlaced(42);
+    run.hud.setRimLeft(34);
+    run.hud.showWin();
+  }
+
+  // Break a chunk of the rim so it's visibly broken.
+  const now = performance.now() / 1000;
+  const cx = 8, cz = 24;
+  const radius = CFG.ISLAND_RADIUS;
+  const crackCount = 7;
+  for (let i = 0; i < crackCount; i++) {
+    const angle = (i / crackCount) * Math.PI * 2 + 0.5;
+    const dist = radius + 0.4;
+    const x = Math.round(cx + Math.cos(angle) * dist);
+    const z = Math.round(cz + Math.sin(angle) * dist);
+    const topY = world.topOfColumn(x, z);
+    if (topY < 1) continue;
+    for (let h = 0; h < 2 && topY - h >= 0; h++) {
+      const y = topY - h;
+      if (world.isStable(x, y, z)) continue;
+      if (world.get(x, y, z) === -1) continue;
+      run.crackedBlocks.push({ x, y, z, fallAt: now + 0.9 });
+      g.effects.addCrackOverlay(world, x, y, z, now + 0.9);
+    }
+  }
+  // Drop debris.
+  g.effects.debrisBurst({ x: 12, y: 22, z: 20 }, 0x808088, 22, 6, 2.6);
+  g.effects.debrisBurst({ x: 5, y: 20, z: 28 }, 0x5a8250, 14, 5, 2.1);
+
+  // Win-orbit camera.
+  const camObj = run.cameras.getObject();
+  camObj.position.set(26, 20, 16);
+  camObj.lookAt(8, CFG.ISLAND_TOP - 1, 24);
+}
+
+// ---------- public API ----------
+
+export function setGlobals(globals) {
+  g = globals;
+}

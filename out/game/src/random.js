@@ -1,55 +1,69 @@
-// Seeded randomness and smooth value noise, so a ?seed=N always grows the same island and the
-// same procedural textures. No global Math.random anywhere in the game.
+// Skybreak Isle — seeded RNG (mulberry32) + smooth 2D value noise.
+// No Math.random anywhere in game logic.
 
-/** Mulberry32: a small, fast, seeded generator returning floats in [0, 1). */
-export function createRandom(seed) {
-  let a = seed >>> 0;
-  const next = () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+// mulberry32 — a small, fast, well-behaved seeded PRNG.
+export function mulberry32(seed) {
+  let s = seed | 0;
+  return function () {
+    s = (s + 0x6d2b79f5) | 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
-  next.range = (min, max) => min + next() * (max - min);
-  next.int = (min, max) => Math.floor(next.range(min, max + 1));
-  next.pick = (list) => list[Math.floor(next() * list.length)];
-  next.chance = (p) => next() < p;
-  return next;
 }
 
-/** A stable hash of three integers to [0, 1), used as the lattice of the value noise. */
-function hash3(x, y, z) {
-  let h = Math.imul(x, 374761393) ^ Math.imul(y, 668265263) ^ Math.imul(z, 2147483647);
-  h = Math.imul(h ^ (h >>> 13), 1274126177);
-  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+// integer hash for value noise — wrap a 32-bit hash into 0..1.
+function hash2D(x, y) {
+  let h = Math.imul(x | 0, 374761393) ^ (y | 0);
+  h = Math.imul(h ^ (h >>> 13), 1274328723);
+  h = h ^ (h >>> 16);
+  return (h >>> 0) / 4294967296;
 }
 
-const fade = (t) => t * t * (3 - 2 * t);
+// smoothstep
+function smooth(t) {
+  return t * t * (3 - 2 * t);
+}
 
-/** Smooth 2D value noise in [0, 1) with the given lattice scale; octaves stack detail on it. */
-export function noise2(seed, x, z, scale = 8, octaves = 2) {
+// 2D value noise — continuous, 0..1, deterministic for integer coords.
+// Samples at the four corners of the unit cell and bilinearly blends.
+export function valueNoise2D(x, y) {
+  const ix = Math.floor(x);
+  const iy = Math.floor(y);
+  const fx = x - ix;
+  const fy = y - iy;
+
+  const n00 = hash2D(ix, iy);
+  const n10 = hash2D(ix + 1, iy);
+  const n01 = hash2D(ix, iy + 1);
+  const n11 = hash2D(ix + 1, iy + 1);
+
+  const sx = smooth(fx);
+  const sy = smooth(fy);
+
+  const top = n00 + (n10 - n00) * sx;
+  const bot = n01 + (n11 - n01) * sx;
+  return top + (bot - top) * sy;
+}
+
+// fractal value noise — a few octaves, each halved in amplitude and doubled in frequency.
+export function fractalNoise2D(x, y, octaves = 3, lacunarity = 2, gain = 0.5) {
   let value = 0;
-  let weight = 0;
-  let amp = 1;
-  let freq = 1 / scale;
-  for (let o = 0; o < octaves; o += 1) {
-    const fx = x * freq;
-    const fz = z * freq;
-    const x0 = Math.floor(fx);
-    const z0 = Math.floor(fz);
-    const tx = fade(fx - x0);
-    const tz = fade(fz - z0);
-    const a = hash3(x0, z0, seed + o * 97);
-    const b = hash3(x0 + 1, z0, seed + o * 97);
-    const c = hash3(x0, z0 + 1, seed + o * 97);
-    const d = hash3(x0 + 1, z0 + 1, seed + o * 97);
-    const top = a + (b - a) * tx;
-    const bottom = c + (d - c) * tx;
-    value += (top + (bottom - top) * tz) * amp;
-    weight += amp;
-    amp *= 0.5;
-    freq *= 2;
+  let amplitude = 1;
+  let frequency = 1;
+  let maxAmp = 0;
+  for (let i = 0; i < octaves; i++) {
+    value += amplitude * valueNoise2D(x * frequency, y * frequency);
+    maxAmp += amplitude;
+    amplitude *= gain;
+    frequency *= lacunarity;
   }
-  return value / weight;
+  return value / maxAmp;
+}
+
+// A helper that derives a deterministic float from a seed+index for "dice" rolls
+// that need to be stable for a given seed but varied across the island.
+export function dice(seed, index) {
+  const rnd = mulberry32(seed + Math.imul(index | 0, 0x9e3779b1));
+  return rnd();
 }

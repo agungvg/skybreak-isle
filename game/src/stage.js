@@ -1,166 +1,256 @@
-// The stage: three.js renderer, camera, sky dome, sun, fog, drifting voxel clouds and the shadow
-// rig. It knows nothing about the island; the game adds and removes its world meshes here.
-import { SKY } from './config.js';
+// Skybreak Isle — stage: three.js renderer, sky, sun, fog, clouds, resize.
+// WebGL renderer, antialiased, soft shadows (2048 shadow map over the island),
+// ACES tone mapping, a gradient sky dome, directional sun + hemisphere light,
+// fog, a dozen blocky cloud clusters, a glowing sun sprite, resize handling.
 
-const THREE = window.THREE;
-const SUN_DIR = new THREE.Vector3(0.52, 0.72, 0.31).normalize();
+import { CFG } from "./config.js";
 
-/** Create the WebGL renderer with the game's colour and shadow settings. */
-export function createRenderer(canvas) {
-  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
-  renderer.setSize(window.innerWidth, window.innerHeight, false);
+let THREE = null;
+let renderer = null;
+let scene = null;
+let camera = null;
+let skyDome = null;
+let sunLight = null;
+let hemiLight = null;
+let cloudGroup = null;
+let sunSprite = null;
+let fog = null;
+
+// Exposed for game to move the camera.
+export function setCamera(cameraArg) {
+  camera = cameraArg;
+}
+
+// Called once at bootstrap with the THREE global.
+export function initStage(three) {
+  THREE = three;
+
+  // Renderer.
+  renderer = new THREE.WebGLRenderer({
+    antialias: true,
+    powerPreference: "high-performance",
+  });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-  if ('outputColorSpace' in renderer) renderer.outputColorSpace = THREE.SRGBColorSpace;
-  else renderer.outputEncoding = THREE.sRGBEncoding;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.12;
-  return renderer;
+  renderer.toneMappingExposure = 1.05;
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  renderer.domElement.style.display = "block";
+  renderer.domElement.style.width = "100%";
+  renderer.domElement.style.height = "100%";
+  renderer.domElement.id = "view";
+
+  // Scene.
+  scene = new THREE.Scene();
+  scene.fog = new THREE.Fog(CFG.SKY_HORIZON, CFG.FOG_NEAR, CFG.FOG_FAR);
+
+  // Camera.
+  camera = new THREE.PerspectiveCamera(CFG.FOV, window.innerWidth / window.innerHeight, 0.1, CFG.FAR_PLANE);
+  camera.position.set(0, CFG.ISLAND_TOP + 4, 14);
+  camera.lookAt(0, CFG.ISLAND_TOP - 2, 0);
+
+  // Lights.
+  sunLight = new THREE.DirectionalLight(0xffeedd, 1.4);
+  sunLight.position.set(60, 80, 40);
+  sunLight.castShadow = true;
+  sunLight.shadow.mapSize.width = 2048;
+  sunLight.shadow.mapSize.height = 2048;
+  sunLight.shadow.camera.near = 1;
+  sunLight.shadow.camera.far = 220;
+  sunLight.shadow.camera.left = -80;
+  sunLight.shadow.camera.right = 80;
+  sunLight.shadow.camera.top = 80;
+  sunLight.shadow.camera.bottom = -80;
+  sunLight.shadow.bias = -0.0005;
+  scene.add(sunLight);
+
+  hemiLight = new THREE.HemisphereLight(0x87ceeb, 0x3a2a1a, 0.6);
+  scene.add(hemiLight);
+
+  // Sky dome — a big sphere with a gradient shader.
+  buildSkyDome();
+
+  // Sun sprite.
+  buildSunSprite();
+
+  // Clouds.
+  buildClouds();
+
+  // Ground fog sprite? Keep as part of sky.
+  // Add the renderer's canvas to the document body — but the HTML already has
+  // a #view canvas. We'll reuse that: set the renderer's domElement to it.
+  // Actually the spec says index.html has a <canvas id="view">. We'll attach
+  // renderer.domElement to #view in main.js. Here we just create it.
+  // For simplicity, append to body if not already in DOM.
+  const existing = document.getElementById("view");
+  if (existing && existing.tagName === "CANVAS") {
+    // Replace the existing canvas with the renderer's.
+    existing.replaceWith(renderer.domElement);
+  } else {
+    document.body.appendChild(renderer.domElement);
+  }
 }
 
-function createSkyDome() {
-  const geometry = new THREE.SphereGeometry(320, 32, 18);
-  const material = new THREE.ShaderMaterial({
+// Build the gradient sky dome.
+function buildSkyDome() {
+  const verts = `
+    varying vec3 vWorldPos;
+    void main() {
+      vWorldPos = position;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `;
+  const frag = `
+    uniform vec3 topColor;
+    uniform vec3 horizonColor;
+    uniform vec3 glowColor;
+    uniform float glowStrength;
+    varying vec3 vWorldPos;
+    void main() {
+      float h = normalize(vWorldPos).y;
+      vec3 col = mix(horizonColor, topColor, smoothstep(-0.1, 0.6, h));
+      // warm glow band near horizon
+      float glow = exp(-abs(h - 0.0) * 6.0) * glowStrength;
+      col += glowColor * glow;
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `;
+
+  const skyGeo = new THREE.SphereGeometry(380, 32, 16);
+  const skyMat = new THREE.ShaderMaterial({
+    vertexShader: verts,
+    fragmentShader: frag,
+    uniforms: {
+      topColor: { value: CFG.SKY_TOP },
+      horizonColor: { value: CFG.SKY_HORIZON },
+      glowColor: { value: CFG.SKY_GLOW },
+      glowStrength: { value: CFG.SUNGLARE_STRENGTH },
+    },
     side: THREE.BackSide,
     depthWrite: false,
-    uniforms: {
-      top: { value: new THREE.Color(SKY.top) },
-      horizon: { value: new THREE.Color(SKY.horizon) },
-      glow: { value: new THREE.Color(SKY.glow) },
-      sunDir: { value: SUN_DIR.clone() },
-    },
-    vertexShader: `
-      varying vec3 vDir;
-      void main() {
-        vDir = normalize(position);
-        vec4 outPos = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-        gl_Position = outPos.xyww;
-      }
-    `,
-    fragmentShader: `
-      uniform vec3 top;
-      uniform vec3 horizon;
-      uniform vec3 glow;
-      uniform vec3 sunDir;
-      varying vec3 vDir;
-      void main() {
-        float h = clamp(vDir.y * 1.35 + 0.08, 0.0, 1.0);
-        vec3 col = mix(horizon, top, pow(h, 0.72));
-        float band = exp(-pow((vDir.y - 0.02) * 5.0, 2.0));
-        col += glow * band * 0.24;
-        float sun = pow(max(dot(vDir, normalize(sunDir)), 0.0), 40.0);
-        col += glow * sun * 0.9;
-        col += glow * pow(max(dot(vDir, normalize(sunDir)), 0.0), 5.0) * 0.1;
-        gl_FragColor = vec4(col, 1.0);
-      }
-    `,
   });
-  const dome = new THREE.Mesh(geometry, material);
-  dome.frustumCulled = false;
-  dome.renderOrder = -10;
-  return dome;
+  skyDome = new THREE.Mesh(skyGeo, skyMat);
+  scene.add(skyDome);
 }
 
-/** Soft, blocky cloud clusters that drift slowly around the isle. */
-function createClouds(glowTexture) {
-  const group = new THREE.Group();
-  const material = new THREE.MeshLambertMaterial({
-    color: 0xffffff,
-    emissive: 0xdcefff,
-    emissiveIntensity: 0.55,
-    transparent: true,
-    opacity: 0.92,
-    depthWrite: false,
-  });
-  const box = new THREE.BoxGeometry(1, 1, 1);
-  const clouds = [];
-  const rngSeed = [
-    [38, 8, 22, 7.5], [-44, 3, -18, 6.2], [14, -4, -52, 8.4], [-26, 11, 46, 5.6],
-    [58, 14, -34, 9.0], [-62, 6, 20, 6.8], [4, 16, 64, 7.2], [-12, -8, 58, 5.2],
-    [36, -6, -64, 6.4], [-58, 18, -46, 7.8], [68, 1, 12, 6.6], [-4, 5, -30, 5.4],
-  ];
-  for (const [x, y, z, size] of rngSeed) {
-    const cluster = new THREE.Group();
-    const lobes = 3 + Math.floor((Math.abs(x) + Math.abs(z)) % 3);
-    for (let i = 0; i < lobes; i += 1) {
-      const w = size * (0.45 + ((i * 37) % 10) / 16);
-      const h = Math.max(1.8, size * 0.24);
-      const d = size * (0.4 + ((i * 53) % 10) / 18);
-      const lobe = new THREE.Mesh(box, material);
-      lobe.scale.set(w, h, d);
-      lobe.position.set((i - lobes / 2) * size * 0.33, ((i * 29) % 7) * 0.22, ((i * 41) % 9 - 4) * 0.28);
-      cluster.add(lobe);
-    }
-    cluster.position.set(x, y, z);
-    group.add(cluster);
-    clouds.push({ cluster, speed: 0.16 + (size % 3) * 0.05 });
-  }
-  return { group, clouds };
-}
-
-/** Build the stage around a renderer, then keep it in sync with the window. */
-export function createStage(renderer, textures) {
-  const scene = new THREE.Scene();
-  scene.fog = new THREE.Fog(SKY.fog, SKY.fogNear, SKY.fogFar);
-
-  const camera = new THREE.PerspectiveCamera(SKY.fov, window.innerWidth / window.innerHeight, 0.08, SKY.far);
-  camera.rotation.order = 'YXZ';
-
-  const dome = createSkyDome();
-  scene.add(dome);
-
-  const hemisphere = new THREE.HemisphereLight(0xd4ecff, 0x53604b, 0.92);
-  scene.add(hemisphere);
-
-  const sun = new THREE.DirectionalLight(SKY.sun, 1.65);
-  sun.position.copy(SUN_DIR).multiplyScalar(70);
-  sun.castShadow = true;
-  sun.shadow.mapSize.set(2048, 2048);
-  sun.shadow.camera.left = -42;
-  sun.shadow.camera.right = 42;
-  sun.shadow.camera.top = 42;
-  sun.shadow.camera.bottom = -42;
-  sun.shadow.camera.near = 4;
-  sun.shadow.camera.far = 170;
-  sun.shadow.bias = -0.00035;
-  sun.shadow.normalBias = 0.035;
-  scene.add(sun);
-  scene.add(sun.target);
-
-  const { group: clouds, clouds: cloudList } = createClouds(textures.glow);
-  scene.add(clouds);
-
-  const sunSprite = new THREE.Sprite(new THREE.SpriteMaterial({
-    map: textures.glow,
-    color: 0xffedc4,
-    transparent: true,
-    opacity: 0.95,
+// Build a glowing sun sprite.
+function buildSunSprite() {
+  const canvas = document.createElement("canvas");
+  canvas.width = 128;
+  canvas.height = 128;
+  const ctx = canvas.getContext("2d");
+  const g = ctx.createRadialGradient(64, 64, 0, 64, 64, 64);
+  g.addColorStop(0, "rgba(255,240,200,1)");
+  g.addColorStop(0.15, "rgba(255,220,150,0.9)");
+  g.addColorStop(0.4, "rgba(255,190,90,0.4");
+  g.addColorStop(1, "rgba(255,160,60,0)");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 128, 128);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.needsUpdate = true;
+  const mat = new THREE.SpriteMaterial({
+    map: tex,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
-    fog: false,
-  }));
-  sunSprite.position.copy(SUN_DIR).multiplyScalar(250);
-  sunSprite.scale.set(110, 110, 1);
+    transparent: true,
+    opacity: 0.9,
+  });
+  sunSprite = new THREE.Sprite(mat);
+  sunSprite.position.copy(sunLight.position);
+  sunSprite.scale.set(40, 40, 1);
   scene.add(sunSprite);
-
-  function resize() {
-    const w = window.innerWidth;
-    const h = window.innerHeight;
-    renderer.setSize(w, h, false);
-    camera.aspect = w / h;
-    camera.updateProjectionMatrix();
-  }
-
-  function update(dt) {
-    for (const cloud of cloudList) {
-      cloud.cluster.position.x += cloud.speed * dt;
-      if (cloud.cluster.position.x > 95) cloud.cluster.position.x = -95;
-    }
-  }
-
-  window.addEventListener('resize', resize);
-  resize();
-
-  return { renderer, scene, camera, sun, hemisphere, dome, clouds, update, resize, sunDir: SUN_DIR };
 }
+
+// Build a dozen blocky cloud clusters.
+function buildClouds() {
+  cloudGroup = new THREE.Group();
+  const rnd = mulberry32(77777);
+  const geo = new THREE.BoxGeometry(2, 0.6, 2);
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0xf0f4ff,
+    roughness: 1.0,
+    metalness: 0,
+    transparent: true,
+    opacity: 0.55,
+  });
+  for (let i = 0; i < 12; i++) {
+    const cluster = new THREE.Group();
+    const count = 3 + (rnd() * 3) | 0;
+    for (let j = 0; j < count; j++) {
+      const m = new THREE.Mesh(geo, mat);
+      m.position.set(
+        (rnd() - 0.5) * 6,
+        (rnd() * 1.5) | 0,
+        (rnd() - 0.5) * 6
+      );
+      m.scale.set(1 + rnd() * 1.5, 0.6 + rnd() * 0.4, 1 + rnd() * 1.5);
+      cluster.add(m);
+    }
+    cluster.position.set(
+      (rnd() - 0.5) * 120,
+      30 + rnd() * 18,
+      (rnd() - 0.5) * 120
+    );
+    cloudGroup.add(cluster);
+  }
+  scene.add(cloudGroup);
+}
+
+function mulberry32(seed) {
+  let s = seed | 0;
+  return function () {
+    s = (s + 0x6d2b79f5) | 0;
+    let t = Math.imul(s ^ (s >>> 15), 1 | s);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Resize.
+export function onResize() {
+  if (!renderer || !camera) return;
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  renderer.setSize(w, h);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+}
+
+// Step clouds slowly.
+export function stepClouds(dt) {
+  if (!cloudGroup) return;
+  cloudGroup.children.forEach((c) => {
+    c.position.x += dt * 2.2;
+    if (c.position.x > 140) c.position.x = -140;
+  });
+}
+
+// Update sun sprite to follow light.
+export function updateSun() {
+  if (sunSprite) sunSprite.position.copy(sunLight.position);
+}
+
+// Render.
+export function render() {
+  if (renderer && scene && camera) {
+    renderer.render(scene, camera);
+  }
+}
+
+// Add pieces to scene — called after world meshes are built.
+export function addToScene(objects) {
+  if (!scene) return;
+  objects.forEach((o) => {
+    if (o) scene.add(o);
+  });
+}
+
+// Expose scene / renderer / camera for outside use.
+export function sceneRef() { return scene; }
+export function rendererRef() { return renderer; }
+export function cameraRef() { return camera; }
+export function skyDomeRef() { return skyDome; }
+export function sunLightRef() { return sunLight; }
+export function hemiLightRef() { return hemiLight; }

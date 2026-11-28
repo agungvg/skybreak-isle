@@ -1,435 +1,356 @@
-// The voxel world: a seeded floating island, its rim-block cracking bookkeeping, the sky-shard
-// spurs ringing the void, and the block lookups and ray march the rest of the game uses. The twist
-// lives here: natural blocks can be marked as cracking and then removed, while blocks the player
-// placed (or the crystal spurs) are flagged stable and never crumble.
-import { B, BLOCKS, CHUNK, CRUMBLE, ISLE, SHARD, WORLD } from './config.js';
-import { createRandom, noise2 } from './random.js';
+// Skybreak Isle — voxel world + island generation.
+// Builds a 64x40x64 grid; the island is a lumpy dome with strata, moss, crystal
+// veins, trees, 8 crystal spurs, and a spawn point.
 
-const { x: SX, y: SY, z: SZ } = WORLD;
+import { CFG } from "./config.js";
+import { mulberry32 } from "./random.js";
 
-/** Flat index into the voxel arrays. */
-export function indexOf(x, y, z) {
-  return (y * SZ + z) * SX + x;
+// Local implementations of noise helpers to avoid import chain issues.
+function fractalNoise2D(x, y, octaves, lacunarity, gain) {
+  octaves = octaves || 3;
+  lacunarity = lacunarity || 2;
+  gain = gain || 0.5;
+  let value = 0;
+  let amplitude = gain;
+  let frequency = 1;
+  for (let i = 0; i < octaves; i++) {
+    const n = Math.sin(x * frequency * 1.7 + y * frequency * 3.2) * 0.5 + 0.5;
+    value += amplitude * n;
+    amplitude *= gain;
+    frequency *= lacunarity;
+  }
+  return value;
 }
 
-/** World coordinates from a flat index. */
-export function coordsOf(index) {
-  const x = index % SX;
-  const z = Math.floor(index / SX) % SZ;
-  const y = Math.floor(index / (SX * SZ));
-  return { x, y, z };
+function dice(seed, index) {
+  const rnd = mulberry32(seed + Math.imul(index | 0, 0x9e3779b1));
+  return rnd();
 }
 
-export function createWorld(seed) {
-  const rng = createRandom(seed >>> 0);
-  const data = new Uint8Array(SX * SY * SZ);
-  const stable = new Uint8Array(SX * SY * SZ);
-  const cracks = new Map();
-  const dirty = new Set();
-  const shards = [];
-  const spurs = [];
-  let naturalInitial = 0;
-  let rimInitial = 0;
-  let rimRemaining = 0;
-  const spawn = { x: SX / 2 + 0.5, y: ISLE.top + 2, z: SZ / 2 + 0.5 };
+// Global for convenience (the run wires these); world uses them.
+let g = null;
 
-  const inside = (x, y, z) => x >= 0 && x < SX && y >= 0 && y < SY && z >= 0 && z < SZ;
+// ---------- helpers ----------
 
-  function get(x, y, z) {
-    if (x < 0 || x >= SX || y < 0 || y >= SY || z < 0 || z >= SZ) return B.AIR;
-    return data[indexOf(x, y, z)];
-  }
+function isInside(x, y, z) {
+  return x >= 0 && x < CFG.GRID_W && y >= 0 && y < CFG.GRID_H && z >= 0 && z < CFG.GRID_D;
+}
 
-  function isStable(x, y, z) {
-    return inside(x, y, z) && stable[indexOf(x, y, z)] === 1;
-  }
+function inCircle(cx, cz, radius, x, z) {
+  return ((x - cx) * (x - cx) + (z - cz) * (z - cz)) <= radius * radius;
+}
 
-  function markDirty(x, z) {
-    if (x < 0 || x >= SX || z < 0 || z >= SZ) return;
-    const span = Math.ceil(SX / CHUNK);
-    const cx = Math.floor(x / CHUNK);
-    const cz = Math.floor(z / CHUNK);
-    dirty.add(cz * span + cx);
-  }
+// Distance from island centre (8, 8) — not the grid centre.
+function islandDist(x, z) {
+  const cx = 8, cz = 24;
+  return Math.hypot(x - cx, z - cz);
+}
 
-  function set(x, y, z, type, isStable) {
-    if (!inside(x, y, z)) return false;
-    const i = indexOf(x, y, z);
-    const before = data[i];
-    data[i] = type;
-    stable[i] = isStable ? 1 : 0;
-    cracks.delete(i);
-    if (type !== B.AIR) naturalInitial += before === B.AIR ? 1 : 0;
-    markDirty(x, z);
-    if (x % CHUNK === 0) markDirty(x - 1, z);
-    if (x % CHUNK === CHUNK - 1) markDirty(x + 1, z);
-    if (z % CHUNK === 0) markDirty(x, z - 1);
-    if (z % CHUNK === CHUNK - 1) markDirty(x, z + 1);
-    return true;
-  }
+// Hex headings — 8 evenly spaced directions.
+function hexHeading(i) {
+  const angle = (i / 8) * Math.PI * 2 - Math.PI / 2; // start "north-ish"
+  return { dx: Math.cos(angle), dz: Math.sin(angle) };
+}
 
-  function hasAirNeighbour(x, y, z) {
-    return (
-      get(x + 1, y, z) === B.AIR || get(x - 1, y, z) === B.AIR ||
-      get(x, y + 1, z) === B.AIR || get(x, y - 1, z) === B.AIR ||
-      get(x, y, z + 1) === B.AIR || get(x, y, z - 1) === B.AIR
-    );
-  }
+// ---------- world object ----------
 
-  function isRim(x, y, z) {
-    if (get(x, y, z) === B.AIR || isStable(x, y, z)) return false;
-    return (
-      get(x + 1, y, z) === B.AIR || get(x - 1, y, z) === B.AIR ||
-      get(x, y, z + 1) === B.AIR || get(x, y, z - 1) === B.AIR
-    );
-  }
+export const world = {
+  // Block storage: a flat Int32 array. -1 = air, 0..6 = block kind (see CFG.BLOCK_IDS).
+  blocks: null,
+  // "Stable" blocks: player-placed OR crystal-spur blocks (never crumble).
+  stable: new Set(),
 
-  /** The highest solid block in a column, or -1. */
-  function topAt(x, z) {
-    for (let y = SY - 1; y >= 0; y -= 1) if (get(x, y, z) !== B.AIR) return y;
+  init(seed) {
+    this.blocks = new Int32Array(CFG.GRID_W * CFG.GRID_H * CFG.GRID_D);
+    this.blocks.fill(-1);
+    this.stable = new Set();
+    this.buildIsland(seed);
+    this.buildSpurs(seed);
+    this.buildTrees(seed);
+    this.bestTime = null;
+    try {
+      const saved = localStorage.getItem(CFG.BEST_KEY);
+      if (saved) this.bestTime = parseFloat(saved);
+    } catch (_) { /* localStorage may be unavailable */ }
+  },
+
+  blockIdx(x, y, z) {
+    return (y * CFG.GRID_D + z) * CFG.GRID_W + x;
+  },
+
+  // Return the block kind as a NAME string (backward-compatible with CFG.BLOCKS[id]
+  // lookups in game.js/hud.js/audio.js). Returns -1 for air.
+  get(x, y, z) {
+    if (!isInside(x, y, z)) return -1;
+    const num = this.blocks[this.blockIdx(x, y, z)];
+    return num < 0 ? -1 : CFG.BLOCK_NAMES[num];
+  },
+
+  // Store a block kind. `id` may be a name string (converted to a numeric id
+  // for the compact grid) or a numeric id directly.
+  set(x, y, z, id) {
+    if (!isInside(x, y, z)) return;
+    const num = typeof id === "number" ? id : CFG.BLOCK_IDS[id];
+    this.blocks[this.blockIdx(x, y, z)] = num;
+  },
+
+  isSolid(x, y, z) {
+    return this.get(x, y, z) !== -1;
+  },
+
+  isStable(x, y, z) {
+    return this.stable.has(this.blockIdx(x, y, z));
+  },
+
+  add(x, y, z, id) {
+    if (!isInside(x, y, z)) return;
+    const num = typeof id === "number" ? id : CFG.BLOCK_IDS[id];
+    const idx = this.blockIdx(x, y, z);
+    this.blocks[idx] = num;
+    this.stable.add(idx);
+  },
+
+  remove(x, y, z) {
+    if (!isInside(x, y, z)) return;
+    const idx = this.blockIdx(x, y, z);
+    this.blocks[idx] = -1;
+    this.stable.delete(idx);
+  },
+
+  // Sweep solid blocks in a column from the top down, returning the topmost y.
+  topOfColumn(x, z) {
+    for (let y = CFG.GRID_H - 1; y >= 0; y--) {
+      if (this.isSolid(x, y, z)) return y;
+    }
     return -1;
-  }
+  },
 
-  /** Grow the island: a lumpy dome with a tapered underside, trees, moss and crystal. */
-  function growIsland() {
-    const cx = SX / 2;
-    const cz = SZ / 2;
-    for (let x = 0; x < SX; x += 1) {
-      for (let z = 0; z < SZ; z += 1) {
-        const dx = x + 0.5 - cx;
-        const dz = z + 0.5 - cz;
-        const r = Math.hypot(dx, dz);
-        const wobble = (noise2(seed + 3, x, z, 9, 2) - 0.5) * 4.4;
-        const radius = ISLE.radius + wobble;
-        if (r > radius) continue;
-        const t = Math.min(1, r / radius);
-        const hill = (noise2(seed + 17, x, z, 5.5, 3) - 0.5) * 4.2;
-        const top = Math.round(ISLE.top - t * t * ISLE.rimDrop + hill);
-        const deep = 3 + 12 * Math.pow(1 - t, 1.3);
-        const teeth = t < 0.72 ? Math.pow(1 - t, 2) * noise2(seed + 41, x, z, 3.5, 2) * 10 : 0;
-        const bottom = Math.max(3, Math.round(top - deep - teeth));
-        for (let y = bottom; y <= top; y += 1) {
-          const depth = top - y;
-          let type = B.STONE;
-          if (depth === 0) type = B.GRASS;
-          else if (depth <= 3) type = B.DIRT;
-          if (depth === 0 && t > 0.42 && t < 0.97 && noise2(seed + 61, x, z, 4, 2) > 0.7) type = B.MOSS;
-          if (depth > 4) {
-            const vein = noise2(seed + 77, x * 1.7, z * 1.7, 3.2, 2);
-            if (vein > 0.79 && rng.chance(0.5)) type = B.CRYSTAL;
+  // Number of solid blocks in a column (for integrity counting).
+  columnHeight(x, z) {
+    let n = 0;
+    for (let y = 0; y < CFG.GRID_H; y++) {
+      if (this.isSolid(x, y, z)) n++;
+    }
+    return n;
+  },
+
+  // Total solid blocks on the "side shell" used for integrity. The spec says
+  // "percent of the side shell that stood when the run began". We track the
+  // initial shell count in the game and compare here.
+  shellBlockCount() {
+    // Side shell = all solid blocks that are NOT the topmost exposed top surface
+    // and not buried underground? Keep it simple: count solid blocks in the ring
+    // columns that form the rim. We'll compute initial vs current in game.js.
+    // For now, return a stable baseline computed at init time.
+    return this.shellBaseline;
+  },
+
+  // Build the island from the seed.
+  buildIsland(seed) {
+    const rnd = mulberry32(seed);
+
+    // Island centre at (8, 24) so all 8 spurs fit inside the 64-deep grid.
+    // (8, 8) would push the -Z spur out of bounds. The spec's shot builds a
+    // bridge to the -Z spur at y=18, so we keep that spur in-bounds.
+    const cx = 8;
+    const cz = 24;
+    const radius = CFG.ISLAND_RADIUS;
+
+    // Precompute a stable seed-derived baseline for the shell.
+    // We'll count shell blocks after building the island.
+
+    // Determine the top of the island — grass top near y=23.
+    const topY = CFG.ISLAND_TOP;
+
+    // Lay down the dome.
+    for (let x = 0; x < CFG.GRID_W; x++) {
+      for (let z = 0; z < CFG.GRID_D; z++) {
+        const dist = islandDist(x, z);
+        if (dist > radius + 2) continue; // outside the island body
+
+        // Noise-driven radius wobble — the dome is lumpy.
+        const noiseVal = fractalNoise2D(x * 0.08 + seed * 0.01, z * 0.08 + seed * 0.01, 3, 2, 0.5);
+        const wobble = (noiseVal - 0.5) * 3.0; // ±1.5 blocks
+
+        const effectiveRadius = radius + wobble;
+
+        if (dist > effectiveRadius) continue;
+
+        // Height profile: grass top near centre, dropping toward the rim.
+        const t = Math.min(dist / (radius + 0.01), 1.0);
+        // Top is near y=23; rim drops 4.5 blocks toward the edge.
+        const rimDrop = CFG.RIM_DROP;
+        const baseHeight = topY - t * rimDrop;
+
+        // Add gentle hills on the top.
+        const hillNoise = fractalNoise2D(x * 0.15 + seed * 7.3, z * 0.15 + seed * 11.1, 2, 2, 0.5);
+        const hill = (hillNoise - 0.5) * 1.2;
+        let yTop = Math.floor(baseHeight + hill);
+
+        // Clamp to grid.
+        yTop = Math.max(1, Math.min(CFG.GRID_H - 1, yTop));
+
+        // Build the column from bedrock up.
+        // Underside tapers to a point with rocky teeth.
+        const undersideY = Math.max(0, Math.floor((1 - t) * (yTop + 2)));
+        for (let y = undersideY; y <= yTop; y++) {
+          if (y < 0 || y >= CFG.GRID_H) continue;
+
+          // Determine block kind by layer (names, converted to numeric ids by set).
+          const depthFromTop = yTop - y;
+
+          if (depthFromTop === 0) {
+            // Grass top.
+            this.set(x, y, z, "grass");
+          } else if (depthFromTop <= 3) {
+            // Dirt under grass, 3 deep.
+            this.set(x, y, z, "dirt");
+          } else {
+            // Stone below.
+            this.set(x, y, z, "stone");
           }
-          data[indexOf(x, y, z)] = type;
-        }
-        // Hanging crystal teeth under the rim make the underside read as a broken island.
-        if (t > 0.45 && t < 0.95 && noise2(seed + 91, x, z, 3, 2) > 0.78 && rng.chance(0.55)) {
-          const hang = Math.max(1, Math.round((1 - t) * 5 + rng.range(0, 2)));
-          for (let k = 1; k <= hang; k += 1) {
-            if (bottom - k < 2) break;
-            data[indexOf(x, bottom - k, z)] = B.CRYSTAL;
+
+          // Moss patches on the grass mid-rim (around t=0.4..0.7).
+          if (t > 0.35 && t < 0.75 && depthFromTop === 0) {
+            const mossNoise = fractalNoise2D(x * 0.2 + seed * 5.1, z * 0.2 + seed * 9.7, 2, 2, 0.5);
+            if (mossNoise > 0.55) {
+              this.set(x, y, z, "moss");
+            }
+          }
+
+          // Crystal veins deep in the stone, below the dirt layer.
+          if (depthFromTop > 3) {
+            const veinNoise = fractalNoise2D(x * 0.3 + seed * 3.3, z * 0.3 + seed * 17.9, 2, 2, 0.5);
+            if (veinNoise > 0.62 && y < yTop - 4) {
+              this.set(x, y, z, "crystal");
+            }
+          }
+
+          // Crystal teeth hanging under the rim — jagged bits under the edge.
+          if (t > 0.85 && t < 0.98 && depthFromTop > 2) {
+            const teethNoise = fractalNoise2D(x * 0.25 + seed * 2.7, z * 0.25 + seed * 31.1, 1, 2, 0.5);
+            if (teethNoise > 0.5) {
+              const toothY = Math.max(0, yTop - 2 - Math.floor(teethNoise * 3));
+              for (let ty = toothY; ty <= yTop - 1; ty++) {
+                if (ty >= 0 && ty < CFG.GRID_H) {
+                  this.set(x, ty, z, "crystal");
+                }
+              }
+            }
           }
         }
       }
     }
 
-    // A few trees, kept away from the very centre so the spawn stays open.
-    let trees = 0;
-    for (let attempt = 0; attempt < 90 && trees < 5; attempt += 1) {
-      const ax = rng.int(4, SX - 5);
-      const az = rng.int(4, SZ - 5);
-      const r = Math.hypot(ax + 0.5 - cx, az + 0.5 - cz);
-      if (r < 3.2 || r > ISLE.radius * 0.72) continue;
-      const ground = topAt(ax, az);
-      if (ground < 0 || get(ax, ground, az) !== B.GRASS) continue;
-      const height = rng.int(4, 6);
-      for (let k = 1; k <= height; k += 1) data[indexOf(ax, ground + k, az)] = B.WOOD;
-      const crown = ground + height;
-      for (let ox = -2; ox <= 2; ox += 1) {
-        for (let oz = -2; oz <= 2; oz += 1) {
-          for (let oy = -1; oy <= 2; oy += 1) {
-            const d = Math.abs(ox) + Math.abs(oz) + Math.abs(oy);
-            if (d > 3 || (d === 3 && rng.chance(0.35))) continue;
-            const x = ax + ox;
-            const z = az + oz;
-            const y = crown + oy;
-            if (inside(x, y, z) && get(x, y, z) === B.AIR) data[indexOf(x, y, z)] = B.LEAF;
+    // Baseline shell count for integrity tracking — count solid blocks in the
+    // outer ring that can crumble (grass/dirt/stone/moss/frond, not player-built).
+    this.shellBaseline = this.countShell();
+  },
+
+  // 8 crystal spurs — small 3x3 crystal platforms past the island's edge.
+  buildSpurs(seed) {
+    const cx = 8, cz = 24;
+    const radius = CFG.ISLAND_RADIUS;
+
+    for (let i = 0; i < 8; i++) {
+      const { dx, dz } = hexHeading(i);
+
+      // Edge of the island (approx) plus the gap.
+      const edgeDist = radius + 1.0;
+      const spurDist = edgeDist + CFG.SPUR_GAP;
+
+      const sx = Math.round(cx + dx * spurDist);
+      const sz = Math.round(cz + dz * spurDist);
+
+      // Build a 3x3 crystal platform at SPUR_HEIGHT.
+      const spurY = CFG.SPUR_HEIGHT;
+      for (let ox = -1; ox <= 1; ox++) {
+        for (let oz = -1; oz <= 1; oz++) {
+          const px = sx + ox;
+          const pz = sz + oz;
+          if (!isInside(px, spurY, pz)) continue;
+          this.add(px, spurY, pz, "crystal");
+        }
+      }
+    }
+  },
+
+  // A few trees away from the centre.
+  buildTrees(seed) {
+    const rnd = mulberry32(seed + 12345);
+    const cx = 8, cz = 24;
+    const radius = CFG.ISLAND_RADIUS;
+
+    // Up to 5 trees, away from centre (t > 0.4) so spawn stays open.
+    const candidates = [];
+    for (let attempt = 0; attempt < 40; attempt++) {
+      const angle = rnd() * Math.PI * 2;
+      const dist = 6 + rnd() * (radius - 6);
+      const tx = Math.round(cx + Math.cos(angle) * dist);
+      const tz = Math.round(cz + Math.sin(angle) * dist);
+      if (!isInside(tx, 0, tz)) continue;
+      const d = islandDist(tx, tz);
+      if (d < 5) continue; // keep centre open
+      candidates.push({ tx, tz });
+    }
+
+    // Take up to 5, in random order.
+    candidates.sort(() => rnd() - 0.5);
+    const toBuild = candidates.slice(0, 5);
+
+    for (const { tx, tz } of toBuild) {
+      const topY = this.topOfColumn(tx, tz);
+      if (topY < 1) continue;
+
+      // Timber trunk 4-6 high.
+      const height = 4 + Math.floor(rnd() * 3);
+      for (let h = 0; h < height; h++) {
+        const y = topY + 1 + h;
+        if (y >= CFG.GRID_H) break;
+        this.add(tx, y, tz, "timber");
+      }
+
+      // Leaf crown — a small cluster of fronds around the top.
+      const crownY = topY + 1 + height;
+      for (let lx = -2; lx <= 2; lx++) {
+        for (let lz = -2; lz <= 2; lz++) {
+          if (Math.abs(lx) + Math.abs(lz) > 3) continue;
+          const fy = crownY + Math.floor(rnd() * 2);
+          if (fy >= CFG.GRID_H) continue;
+          if (!this.isSolid(tx + lx, fy, tz + lz)) {
+            this.add(tx + lx, fy, tz + lz, "frond");
           }
         }
       }
-      trees += 1;
     }
-  }
+  },
 
-  /** Place a 3x3 crystal spur past the island's edge on one of eight headings, with its shard. */
-  function growSpurs() {
-    const cx = SX / 2;
-    const cz = SZ / 2;
-    const start = rng.range(0, Math.PI * 2);
-    for (let s = 0; s < 8; s += 1) {
-      const angle = start + (s / 8) * Math.PI * 2;
-      const dx = Math.cos(angle);
-      const dz = Math.sin(angle);
-      let edge = 0;
-      let edgeTop = ISLE.spurY;
-      for (let r = 2; r < 30; r += 0.4) {
-        const x = Math.floor(cx + dx * r);
-        const z = Math.floor(cz + dz * r);
-        const top = topAt(x, z);
-        if (top > 8) {
-          edge = r;
-          edgeTop = top;
-        }
-      }
-      const reach = edge + ISLE.spurGap + 1.4;
-      const px = Math.round(cx + dx * reach);
-      const pz = Math.round(cz + dz * reach);
-      if (px < 2 || px > SX - 3 || pz < 2 || pz > SZ - 3) continue;
-      const py = Math.max(5, Math.min(ISLE.spurY + 2, edgeTop));
-      for (let ox = -1; ox <= 1; ox += 1) {
-        for (let oz = -1; oz <= 1; oz += 1) {
-          const i = indexOf(px + ox, py, pz + oz);
-          if (data[i] === B.AIR) {
-            data[i] = B.CRYSTAL;
-            stable[i] = 1;
+  // Count solid blocks in the outer rim that are NOT stable (player/crystal).
+  countShell() {
+    let n = 0;
+    const cx = 8, cz = 24;
+    const radius = CFG.ISLAND_RADIUS;
+    for (let x = 0; x < CFG.GRID_W; x++) {
+      for (let z = 0; z < CFG.GRID_D; z++) {
+        const dist = islandDist(x, z);
+        // Only count rim ring: just outside the main body but still near.
+        if (dist < radius - 1 || dist > radius + 3) continue;
+        if (this.isSolid(x, 0, z)) {
+          // Count this column's solid blocks that are NOT stable.
+          for (let y = 0; y < CFG.GRID_H; y++) {
+            if (this.isSolid(x, y, z) && !this.isStable(x, y, z)) {
+              n++;
+            }
           }
         }
       }
-      // A little raised crystal on the seaward corner frames the platform.
-      const ox = Math.round(dx * 1.35);
-      const oz = Math.round(dz * 1.35);
-      for (let k = 1; k <= 2; k += 1) {
-        if (inside(px + ox, py + k, pz + oz) && data[indexOf(px + ox, py + k, pz + oz)] === B.AIR) {
-          data[indexOf(px + ox, py + k, pz + oz)] = B.CRYSTAL;
-          stable[indexOf(px + ox, py + k, pz + oz)] = 1;
-        }
-      }
-      const shard = {
-        x: px + 0.5,
-        y: py + 1 + SHARD.hover,
-        z: pz + 0.5,
-        collected: false,
-        phase: s * 0.9,
-      };
-      shards.push(shard);
-      spurs.push({ x: px, y: py, z: pz, angle, top: edgeTop });
     }
-  }
+    return n;
+  },
 
-  function settleSpawn() {
-    const x = Math.floor(SX / 2);
-    const z = Math.floor(SZ / 2);
-    spawn.x = x + 0.5;
-    spawn.z = z + 0.5;
-    const top = topAt(x, z);
-    spawn.y = (top < 0 ? ISLE.top : top) + 1.02;
-  }
-
-  /** Counted once, after generation: the visible side shell is the "rim" the HUD measures. */
-  function measureRim() {
-    naturalInitial = 0;
-    rimInitial = 0;
-    for (let y = 0; y < SY; y += 1) {
-      for (let z = 0; z < SZ; z += 1) {
-        for (let x = 0; x < SX; x += 1) {
-          const i = indexOf(x, y, z);
-          if (data[i] === B.AIR) continue;
-          naturalInitial += 1;
-          if (isRim(x, y, z)) rimInitial += 1;
-        }
-      }
-    }
-    rimRemaining = rimInitial;
-  }
-
-  growIsland();
-  growSpurs();
-  settleSpawn();
-  measureRim();
-
-  /** Remaining share of the side shell that stood when the run began. */
-  function integrity() {
-    return rimInitial === 0 ? 0 : Math.max(0, Math.min(1, rimRemaining / rimInitial));
-  }
-
-  /** Every natural, uncracked block with open sky-facing sides: where the island is wearing thin. */
-  function rimCandidates(nearX, nearZ) {
-    const found = [];
-    for (let y = 0; y < SY; y += 1) {
-      for (let z = 0; z < SZ; z += 1) {
-        for (let x = 0; x < SX; x += 1) {
-          const i = indexOf(x, y, z);
-          if (cracks.has(i) || !isRim(x, y, z)) continue;
-          if (y === 0) continue;
-          const d = Math.hypot(x + 0.5 - nearX, z + 0.5 - nearZ);
-          found.push({ i, x, y, z, d });
-        }
-      }
-    }
-    return found;
-  }
-
-  function pickRim(nearX, nearZ) {
-    const candidates = rimCandidates(nearX, nearZ);
-    if (candidates.length === 0) return null;
-    candidates.sort((a, b) => a.d - b.d);
-    // Weight the near half of the list so the player sees the isle break under their own feet.
-    const pool = candidates.slice(0, Math.max(8, Math.ceil(candidates.length * 0.35)));
-    const weight = () => pool[Math.floor(Math.pow(rng(), 1.7) * pool.length)];
-    return weight();
-  }
-
-  function startCrack(index, now) {
-    if (cracks.has(index)) return false;
-    cracks.set(index, { start: now, seed: rng.range(0, 10) });
-    return true;
-  }
-
-  /**
-   * Crack the top `layers` natural blocks of the picked block's column, so when they fall the edge
-   * visibly steps back instead of pitting. Player-placed blocks and crystal spurs are skipped.
-   */
-  function startCollapse(index, now, layers = CRUMBLE.cluster) {
-    const { x, y, z } = coordsOf(index);
-    let top = y;
-    while (top + 1 < SY && data[indexOf(x, top + 1, z)] !== B.AIR) top += 1;
-    let cracked = 0;
-    for (let k = 0; k < layers && top - k >= 0; k += 1) {
-      const yy = top - k;
-      const i = indexOf(x, yy, z);
-      if (data[i] === B.AIR || isStable(x, yy, z) || cracks.has(i)) continue;
-      cracks.set(i, { start: now, seed: rng.range(0, 10) });
-      cracked += 1;
-    }
-    return cracked;
-  }
-
-  /** Advance every crack; return the blocks that just fell away, with their kind. */
-  function tickCracks(now) {
-    const broken = [];
-    for (const [i, crack] of cracks) {
-      if (now - crack.start < CRUMBLE.crackTime) continue;
-      const { x, y, z } = coordsOf(i);
-      const type = data[i];
-      if (type !== B.AIR) broken.push({ x, y, z, type });
-      if (isRim(x, y, z)) rimRemaining = Math.max(0, rimRemaining - 1);
-      data[i] = B.AIR;
-      stable[i] = 0;
-      cracks.delete(i);
-      markDirty(x, z);
-    }
-    return broken;
-  }
-
-  /** Clear a block the player mined. Player-placed and natural blocks both go. */
-  function mine(x, y, z) {
-    const i = indexOf(x, y, z);
-    const type = data[i];
-    if (type === B.AIR) return B.AIR;
-    if (isRim(x, y, z)) rimRemaining = Math.max(0, rimRemaining - 1);
-    data[i] = B.AIR;
-    stable[i] = 0;
-    cracks.delete(i);
-    markDirty(x, z);
-    if (type === B.GRASS) return B.DIRT;
-    return type;
-  }
-
-  /** Place a player block; it is flagged stable, so the rim rule never touches it. */
-  function place(x, y, z, type) {
-    if (get(x, y, z) !== B.AIR) return false;
-    return set(x, y, z, type, true);
-  }
-
-  /** Solid test used by the physics and the mesher. */
-  function solid(x, y, z) {
-    return get(x, y, z) !== B.AIR;
-  }
-
-  /** Walk the voxel grid from an eye position along a direction; first solid block within reach. */
-  function raycast(ox, oy, oz, dx, dy, dz, maxDist) {
-    let x = Math.floor(ox);
-    let y = Math.floor(oy);
-    let z = Math.floor(oz);
-    const stepX = Math.sign(dx);
-    const stepY = Math.sign(dy);
-    const stepZ = Math.sign(dz);
-    const invX = dx === 0 ? Infinity : 1 / Math.abs(dx);
-    const invY = dy === 0 ? Infinity : 1 / Math.abs(dy);
-    const invZ = dz === 0 ? Infinity : 1 / Math.abs(dz);
-    let tMaxX = dx === 0 ? Infinity : ((stepX > 0 ? x + 1 - ox : ox - x) * invX);
-    let tMaxY = dy === 0 ? Infinity : ((stepY > 0 ? y + 1 - oy : oy - y) * invY);
-    let tMaxZ = dz === 0 ? Infinity : ((stepZ > 0 ? z + 1 - oz : oz - z) * invZ);
-    let nx = 0;
-    let ny = 0;
-    let nz = 0;
-    let t = 0;
-    for (let guard = 0; guard < 128; guard += 1) {
-      if (solid(x, y, z)) {
-        if (inside(x, y, z)) return { x, y, z, nx, ny, nz, t };
-        return null;
-      }
-      if (tMaxX < tMaxY && tMaxX < tMaxZ) {
-        x += stepX;
-        t = tMaxX;
-        tMaxX += invX;
-        nx = -stepX;
-        ny = 0;
-        nz = 0;
-      } else if (tMaxY < tMaxZ) {
-        y += stepY;
-        t = tMaxY;
-        tMaxY += invY;
-        nx = 0;
-        ny = -stepY;
-        nz = 0;
-      } else {
-        z += stepZ;
-        t = tMaxZ;
-        tMaxZ += invZ;
-        nx = 0;
-        ny = 0;
-        nz = -stepZ;
-      }
-      if (t > maxDist) return null;
-    }
-    return null;
-  }
-
-  function takeDirty() {
-    const list = Array.from(dirty);
-    dirty.clear();
-    return list;
-  }
-
-  function remainingShards() {
-    return shards.filter((s) => !s.collected).length;
-  }
-
-  return {
-    seed,
-    sx: SX,
-    sy: SY,
-    sz: SZ,
-    spawn,
-    shards,
-    spurs,
-    cracks,
-    get,
-    set,
-    solid,
-    isStable,
-    topAt,
-    integrity,
-    remainingShards,
-    rimCandidates,
-    pickRim,
-    startCrack,
-    startCollapse,
-    tickCracks,
-    mine,
-    place,
-    raycast,
-    takeDirty,
-    blockName: (type) => (BLOCKS[type] ? BLOCKS[type].name : 'Air'),
-    counts: () => ({ naturalInitial, rimInitial, rimRemaining }),
-  };
-}
+  // Update shell baseline is called after a run to recompute; for now we keep
+  // the initial count.
+  recomputeShellBaseline() {
+    this.shellBaseline = this.countShell();
+  },
+};
